@@ -10,8 +10,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.ResultCursor;
 import org.elasticsearch.xpack.esql.datasources.spi.Split;
 
-import java.util.Map;
-
 /** Runs the workflow (once per query), waits for it, and hands its output's rows to ES|QL. */
 final class WorkflowConnector implements Connector {
 
@@ -23,13 +21,7 @@ final class WorkflowConnector implements Connector {
 
     @Override
     public ResultCursor execute(QueryRequest request, Split split) {
-        Map<String, Object> exec = WorkflowConnectorFactory.takeFresh(config);
-        if (exec == null) {
-            try (KibanaClient client = new KibanaClient(config)) {
-                exec = client.await(client.run(client.workflowId()));
-            }
-        }
-        WorkflowOutput.Table table = WorkflowOutput.toTable(WorkflowOutput.stepOutput(exec, config.step()), config.path());
+        WorkflowOutput.Table table = WorkflowRuns.run(config);
         int limit = request.rowLimit();
         return new WorkflowResultCursor(
             table.rows(),

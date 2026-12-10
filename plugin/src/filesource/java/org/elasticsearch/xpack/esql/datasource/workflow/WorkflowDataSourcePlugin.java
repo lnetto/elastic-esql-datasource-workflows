@@ -9,9 +9,10 @@ import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestHandler;
-import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 
 import java.util.Collection;
@@ -26,11 +27,17 @@ import java.util.function.Supplier;
  * through Kibana's Workflows API and returns its output as rows. Scheme {@code workflow://},
  * data source type {@code workflow}.
  *
+ * <p>Elasticsearch 9.5.7 and later. Core reads a registered dataset only through its file source, so the
+ * plugin is a {@link WorkflowStorageProvider} for the scheme plus a {@link WorkflowFormatReader}
+ * registered as format {@code workflow}; the dataset validator stamps that format on every dataset.
+ * (Before 9.5.7 the plugin is a connector: see {@code src/connector}.)
+ *
  * <p>Requires {@code esql.federation.enabled: true} on every node.
  */
 public class WorkflowDataSourcePlugin extends Plugin implements DataSourcePlugin, ActionPlugin {
 
-    private static final Set<String> SCHEMES = Set.of(WorkflowConfig.SCHEME);
+    /** The format every workflow dataset is stored with. */
+    static final String DATASET_FORMAT = "workflow";
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
@@ -51,22 +58,23 @@ public class WorkflowDataSourcePlugin extends Plugin implements DataSourcePlugin
 
     @Override
     public Set<String> supportedSchemes() {
-        return SCHEMES;
+        return Set.of(WorkflowConfig.SCHEME);
     }
 
     @Override
     public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
-        return Map.of(WorkflowConfig.SCHEME, StorageProviderFactory.noConfigKeys(WorkflowStorageProvider::new));
+        return Map.of(WorkflowConfig.SCHEME, WorkflowStorageProvider.factory());
     }
 
     @Override
-    public Set<String> supportedConnectorSchemes() {
-        return SCHEMES;
+    public Set<FormatSpec> formatSpecs() {
+        // No file extensions: the format is chosen only by the dataset's format setting.
+        return Set.of(Compat.formatSpec(DATASET_FORMAT));
     }
 
     @Override
-    public Map<String, ConnectorFactory> connectors(Settings settings) {
-        return Map.of(WorkflowConfig.TYPE, new WorkflowConnectorFactory());
+    public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+        return Map.of(DATASET_FORMAT, (s, blockFactory) -> new WorkflowFormatReader(blockFactory, null));
     }
 
     @Override

@@ -14,41 +14,54 @@ FROM wf_tor_exits                               // runs the "tor-exit-nodes" wor
 Anything a workflow can reach (a URL via `http`, a connector, an Elasticsearch request, data built with
 `data.set`) becomes queryable with `WHERE`, `EVAL`, `STATS`, `LOOKUP JOIN` and the rest.
 
-> **Experimental.** ES|QL Data Federation is experimental in Elasticsearch 9.5 and this plugin uses its
-> internal SPI. Each zip works with exactly one Elasticsearch version. Community project, not an official
+> **Experimental.** ES|QL Data Federation is experimental in Elasticsearch 9.5 and 9.6 and this plugin uses
+> its internal SPI. Each zip works with exactly one Elasticsearch version. Community project, not an official
 > Elastic product.
+
+| Elasticsearch | |
+|---|---|
+| 9.6.0 | supported |
+| 9.5.7 | supported from plugin 0.3.0 (the 0.2.1 zip for 9.5.7 installs but every query fails) |
+| 9.5.4 to 9.5.6 | supported |
+| Elastic Cloud Serverless | not possible: Serverless projects don't accept custom plugins |
 
 ## 1. Install the plugin
 
-Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.2.1-es9.5.4.zip`. Zips for new Elasticsearch releases are added automatically within a day. Or build it:
+Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.3.0-es9.6.0.zip`. Zips for new Elasticsearch releases are added automatically within a day. Or build it:
 
 ```bash
-./build-plugin.sh    # -> dist/esql-datasource-workflow-0.2.1-es9.5.4.zip
-ES_VERSION=9.5.5 ./build-plugin.sh    # another Elasticsearch version
+./build-plugin.sh    # -> dist/esql-datasource-workflow-0.3.0-es9.6.0.zip
+ES_VERSION=9.5.7 ./build-plugin.sh    # another Elasticsearch version
 ```
 
 **Self-managed**, on every node, then restart them one by one:
 
 ```bash
-bin/elasticsearch-plugin install file:///path/to/esql-datasource-workflow-0.2.1-es9.5.4.zip
+bin/elasticsearch-plugin install file:///path/to/esql-datasource-workflow-0.3.0-es9.6.0.zip
 echo 'esql.federation.enabled: true' >> config/elasticsearch.yml
 ```
 
 **Docker**, with the plugin baked into the image:
 
 ```bash
-docker build -f docker/Dockerfile -t elasticsearch-esql-workflow:9.5.4 .
+docker build -f docker/Dockerfile -t elasticsearch-esql-workflow:9.6.0 .
 ```
 
 Run it with `-e esql.federation.enabled=true`.
 
 **Elastic Cloud Hosted:**
 
-1. **Deployments → Extensions → Create extension**: type *plugin*, version `9.5.4`, upload the zip.
+1. **Deployments → Extensions → Create extension**: type *plugin*, version `9.6.0`, upload the zip.
 2. **Edit deployment → Elasticsearch → Manage plugins and extensions**: enable it.
 3. **Elasticsearch user settings**: `esql.federation.enabled: true`. Save (rolling restart).
 
 Needs a licence with ES|QL Data Federation (Enterprise or trial). Check with `GET _cat/plugins`.
+
+**Upgrading Elasticsearch:** remove the old zip and install the one for the new version on each node
+(`bin/elasticsearch-plugin remove esql-datasource-workflow`). When you cross from 9.5.6 or earlier to 9.5.7
+or later, also **`PUT` every workflow dataset again** with the same body. From 9.5.7 Elasticsearch reads a
+dataset only through its file source, so the plugin stores `"format": "workflow"` on each dataset when you
+`PUT` it; datasets stored before that don't have it.
 
 ## 2. Create the data source
 
@@ -63,6 +76,10 @@ PUT _query/data_source/workflows
 There's no key to store. For each query the plugin makes a short-lived API key for the person running it,
 calls Kibana with it, and invalidates it straight after, so the workflow runs with *their* privileges and
 Kibana records them as the one who ran it.
+
+So whoever queries needs, besides `read` on the dataset's name: the cluster privilege `manage_own_api_key`,
+the Kibana **Workflows** privileges to read and execute workflows and read executions, and whatever the
+workflow's steps need (an `http` step needs Kibana's **Actions and Connectors** read privilege).
 
 ## 3. Create the sample workflows
 
@@ -199,7 +216,7 @@ PUT _query/dataset/wf_tor_exits
 
 ### Inputs at query time
 
-A syntax like `FROM fetch-lines url=https://…` isn't possible in Elasticsearch 9.5.4. `FROM` only takes
+A syntax like `FROM fetch-lines url=https://…` isn't possible in Elasticsearch 9.6.0. `FROM` only takes
 dataset names, `SET` only takes Elasticsearch's own settings, and plugins can't extend the grammar. So
 for now it's one dataset per set of inputs.
 
@@ -218,6 +235,10 @@ workflows.
 
 | path | |
 |---|---|
-| `plugin/` | the plugin (Java 21, ES 9.5.4) and its tests (a real Kibana 9.5.4 execution) |
+| `plugin/` | the plugin (Java 21) and its tests (a real Kibana 9.5.4 execution) |
+| `plugin/src/main` | what every version shares: Kibana client, per-user key, output to rows |
+| `plugin/src/filesource` | Elasticsearch 9.5.7 and later: a storage provider and a format reader |
+| `plugin/src/connector` | Elasticsearch before 9.5.7: a connector |
+| `plugin/src/compat` | the SPI differences between the releases `filesource` builds for |
 | `docker/` | Elasticsearch image with the plugin baked in |
 | `scripts/extract-es-jars.sh` | pulls the SPI jars out of the stock ES image |

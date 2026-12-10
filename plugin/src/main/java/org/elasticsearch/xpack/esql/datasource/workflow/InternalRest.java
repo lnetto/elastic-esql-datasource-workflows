@@ -145,6 +145,11 @@ final class InternalRest {
             return headers;
         }
 
+        // In HttpRequest from Elasticsearch 9.6.0; no @Override so earlier versions still compile.
+        public String getScheme() {
+            return "http";
+        }
+
         @Override
         public HttpBody body() {
             return body;

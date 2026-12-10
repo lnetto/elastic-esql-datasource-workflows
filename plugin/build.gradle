@@ -20,8 +20,11 @@ repositories {
     mavenCentral()
 }
 
-// The datasource SPI changes between patch releases; src/compat/es-<first version>/ holds the
-// code that differs. Each shim set is named after the first Elasticsearch release it targets.
+// The datasource SPI is internal and changes between releases.
+//  - Before 9.5.7 the plugin is a connector (src/connector).
+//  - From 9.5.7 core reads a registered dataset only through its file source, so the plugin is a storage
+//    provider and a format reader (src/filesource). What differs between those releases is in
+//    src/compat/es-<first version>/; each is named after the first Elasticsearch release it targets.
 def esVersionAtLeast = { String min ->
     def a = esVersion.tokenize('.').collect { it as int }
     def b = min.tokenize('.').collect { it as int }
@@ -31,7 +34,12 @@ def esVersionAtLeast = { String min ->
     }
     return true
 }
-sourceSets.main.java.srcDir(esVersionAtLeast('9.5.7') ? 'src/compat/es-9.5.7/java' : 'src/compat/es-pre-9.5.7/java')
+if (esVersionAtLeast('9.5.7')) {
+    sourceSets.main.java.srcDir('src/filesource/java')
+    sourceSets.main.java.srcDir(esVersionAtLeast('9.6.0') ? 'src/compat/es-9.6.0/java' : 'src/compat/es-9.5.7/java')
+} else {
+    sourceSets.main.java.srcDir('src/connector/java')
+}
 
 def esLibs = fileTree(dir: 'es-libs', include: [
     'lib/*.jar',

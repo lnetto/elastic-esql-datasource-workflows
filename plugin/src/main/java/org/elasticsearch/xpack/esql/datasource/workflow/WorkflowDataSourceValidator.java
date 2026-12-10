@@ -17,6 +17,8 @@ import java.util.Map;
  */
 final class WorkflowDataSourceValidator implements DataSourceValidator {
 
+    private static final String FORMAT_KEY = "format";
+
     @Override
     public String type() {
         return WorkflowConfig.TYPE;
@@ -51,6 +53,7 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         Map<String, Object> datasetSettings
     ) {
         ValidationException errors = new ValidationException();
+        String format = WorkflowDataSourcePlugin.DATASET_FORMAT;
         if (WorkflowConfig.handles(resource) == false) {
             errors.addValidationError("dataset resource must be workflow://<workflow name or id>, got [" + resource + "]");
         }
@@ -60,6 +63,12 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         }
         if (datasetSettings != null) {
             for (Map.Entry<String, Object> e : datasetSettings.entrySet()) {
+                if (FORMAT_KEY.equals(e.getKey()) && format != null) {
+                    if (format.equals(String.valueOf(e.getValue())) == false) {
+                        errors.addValidationError("dataset setting [format] must be [" + format + "], got [" + e.getValue() + "]");
+                    }
+                    continue;
+                }
                 if (WorkflowConfig.CONFIG_KEYS.contains(e.getKey()) == false) {
                     errors.addValidationError("unknown dataset setting [" + e.getKey() + "] for data source type [workflow]; recognised: "
                         + WorkflowConfig.CONFIG_KEYS);
@@ -77,6 +86,12 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         if (errors.validationErrors().isEmpty() == false) {
             throw errors;
         }
-        return datasetSettings == null ? Map.of() : Map.copyOf(datasetSettings);
+        Map<String, Object> stored = new HashMap<>(datasetSettings == null ? Map.of() : datasetSettings);
+        if (format != null) {
+            // From Elasticsearch 9.5.7 a dataset is read by the file source, which only claims a
+            // location without a file extension when the dataset names its reader.
+            stored.put(FORMAT_KEY, format);
+        }
+        return stored;
     }
 }
