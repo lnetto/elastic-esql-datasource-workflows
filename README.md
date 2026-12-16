@@ -18,9 +18,14 @@ Anything a workflow can reach (a URL via `http`, a connector, an Elasticsearch r
 > internal SPI. Each zip works with exactly one Elasticsearch version. Community project, not an official
 > Elastic product.
 
+> **Elasticsearch 9.5.4 and 9.5.5 only, for now.** From 9.5.6 Elasticsearch refuses connector plugins like this one
+> for `FROM <dataset>` queries ([elastic/elasticsearch#162545](https://github.com/elastic/elasticsearch/pull/162545)):
+> they install, but every query fails with `cannot be read through non-file source type`. The 9.5.6+ zips have been
+> withdrawn from the releases. Support for newer versions needs a redesign, which is in progress.
+
 ## 1. Install the plugin
 
-Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.2.2-es9.5.4.zip`. Zips for new Elasticsearch releases are added automatically within a day. Or build it:
+Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.2.2-es9.5.4.zip`. Zips for new Elasticsearch releases up to `maxEsVersion` are added automatically within a day. Or build it:
 
 ```bash
 ./build-plugin.sh    # -> dist/esql-datasource-workflow-0.2.2-es9.5.4.zip
