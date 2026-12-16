@@ -235,6 +235,7 @@ dataset's inputs, and its columns come from that run.
 | path | |
 |---|---|
 | `plugin/` | the plugin (Java 21, ES 9.5.4) and its tests (a real Kibana 9.5.4 execution) |
+| `scripts/release.sh` | builds, tests (e2e) and publishes the zips the release lacks, from this machine |
 | `e2e/run.sh` | end-to-end test in a real Elasticsearch and Kibana, for every supported version (`--local` to test this checkout) |
 | `docker/` | Elasticsearch image with the plugin baked in |
 | `scripts/extract-es-jars.sh` | pulls the SPI jars out of the stock ES image |
