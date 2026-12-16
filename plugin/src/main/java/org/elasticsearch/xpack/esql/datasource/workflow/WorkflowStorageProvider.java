@@ -20,7 +20,7 @@ import java.util.Locale;
  * run by the {@link WorkflowConnector}, not read as byte streams; this exists so the resolver can
  * register a FileList entry for the schemes (same role FlightStorageProvider plays for Flight).
  */
-public final class WorkflowStorageProvider implements StorageProvider {
+public final class WorkflowStorageProvider implements CompatStorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path) {
