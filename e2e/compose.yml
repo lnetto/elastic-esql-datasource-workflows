@@ -1,0 +1,27 @@
+# Elasticsearch with the plugin baked in (e2e/run.sh builds ES_IMAGE from docker/Dockerfile), and the
+# Kibana of the same version whose workflows the plugin runs.
+services:
+  es:
+    image: ${ES_IMAGE:?run through e2e/run.sh}
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: ${ES_PASSWORD}
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: trial
+      esql.federation.enabled: "true"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports: ["127.0.0.1::9200"]
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION:-none}
+    depends_on: [es]
+    environment:
+      ELASTICSEARCH_HOSTS: http://es:9200
+      ELASTICSEARCH_USERNAME: kibana_system
+      ELASTICSEARCH_PASSWORD: ${KIBANA_SYSTEM_PASSWORD:-e2e-kibana-pw}
+      XPACK_SECURITY_ENCRYPTIONKEY: e2e-security-encryption-key-0123456789abcdef
+      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: e2e-saved-objects-encryption-key-0123456789
+      XPACK_REPORTING_ENCRYPTIONKEY: e2e-reporting-encryption-key-0123456789abcdef
+      TELEMETRY_OPTIN: "false"
+      NODE_OPTIONS: --max-old-space-size=1536
+    ports: ["127.0.0.1::5601"]
