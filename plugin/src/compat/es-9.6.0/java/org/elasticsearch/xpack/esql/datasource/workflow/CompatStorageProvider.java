@@ -16,7 +16,7 @@ interface CompatStorageProvider extends StorageProvider {
 
     @Override
     default StorageChildren listChildren(StoragePath prefix, int limit) {
-        // Nothing to list: reads go through the connector, not a directory tree (as for Arrow Flight).
+        // Nothing to list: a workflow:// resource is one workflow, not a directory.
         return null;
     }
 }

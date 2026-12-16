@@ -15,7 +15,7 @@ interface CompatStorageObject extends StorageObject {
 
     @Override
     default StorageIdentity storageIdentity() {
-        // Workflow output changes on every run, so never share cached state.
+        // Every run is new output, so never share cached state.
         return StorageIdentity.unique();
     }
 }

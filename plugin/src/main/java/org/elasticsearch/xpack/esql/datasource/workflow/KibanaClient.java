@@ -34,7 +34,6 @@ import javax.net.ssl.X509ExtendedTrustManager;
  *   <li>{@code GET  /api/workflows/workflow/{id}} and {@code GET /api/workflows}: name → id</li>
  *   <li>{@code POST /api/workflows/workflow/{id}/run}: start a run with the dataset's inputs</li>
  *   <li>{@code GET  /api/workflows/executions/{id}?includeOutput=true}: status, then every step's output</li>
- *   <li>{@code GET  /api/workflows/workflow/{id}/executions?statuses=completed&size=1}: the latest run, for the schema</li>
  * </ul>
  */
 final class KibanaClient implements AutoCloseable {
@@ -147,16 +146,6 @@ final class KibanaClient implements AutoCloseable {
         }
     }
 
-    /** The latest completed run with its outputs, or null when the workflow never completed. */
-    Map<String, Object> latestCompleted(String workflowId) {
-        Map<String, Object> list = json(get("/workflow/" + enc(workflowId) + "/executions?statuses=completed&size=1&omitStepRuns=true"),
-            "list executions");
-        if (list.get("results") instanceof List<?> l && l.isEmpty() == false && l.get(0) instanceof Map<?, ?> first) {
-            return json(get("/executions/" + enc(String.valueOf(first.get("id"))) + "?includeOutput=true"), "get execution");
-        }
-        return null;
-    }
-
     private static String describeError(Map<String, Object> exec) {
         StringBuilder b = new StringBuilder();
         if (exec.get("error") != null) {
@@ -221,7 +210,17 @@ final class KibanaClient implements AutoCloseable {
         throw new IllegalStateException("Kibana " + what + ": unexpected response " + abbreviate(resp.body()));
     }
 
-    private IllegalStateException error(String what, HttpResponse<String> resp) {
+    /** Kibana answered an error: its HTTP status, and the message with Kibana's own reason. */
+    static final class Refused extends IllegalStateException {
+        final int status;
+
+        Refused(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    private Refused error(String what, HttpResponse<String> resp) {
         String hint = switch (resp.statusCode()) {
             case 401 -> " (the querying user's key was refused)";
             case 403 -> " (the key/user lacks the Workflows privileges in this space)";
@@ -236,7 +235,7 @@ final class KibanaClient implements AutoCloseable {
         } catch (IllegalArgumentException e) {
             // not JSON
         }
-        return new IllegalStateException("Kibana " + what + " failed: HTTP " + resp.statusCode() + hint + ": " + abbreviate(msg));
+        return new Refused(resp.statusCode(), "Kibana " + what + " failed: HTTP " + resp.statusCode() + hint + ": " + abbreviate(msg));
     }
 
     private static String abbreviate(String s) {

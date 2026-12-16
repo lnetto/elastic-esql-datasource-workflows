@@ -9,9 +9,10 @@ import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestHandler;
-import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 
 import java.util.Collection;
@@ -22,9 +23,13 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
- * Registers the Kibana Workflows connector for ES|QL: {@code FROM <dataset>} runs the dataset's workflow
+ * Registers the Kibana Workflows data source for ES|QL: {@code FROM <dataset>} runs the dataset's workflow
  * through Kibana's Workflows API and returns its output as rows. Scheme {@code workflow://},
- * data source type {@code workflow}.
+ * data source type {@code workflow}, dataset format {@code workflow}.
+ *
+ * <p>Datasets are read through Elasticsearch's file source: {@link WorkflowStorageProvider} serves a run's output and
+ * {@link WorkflowFormatReader} turns it into rows. Elasticsearch 9.5.6 and later refuse a connector for
+ * {@code FROM <dataset>} (elastic/elasticsearch#162545), and the file source works on every supported version.
  *
  * <p>Requires {@code esql.federation.enabled: true} on every node.
  */
@@ -56,17 +61,17 @@ public class WorkflowDataSourcePlugin extends Plugin implements DataSourcePlugin
 
     @Override
     public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
-        return Map.of(WorkflowConfig.SCHEME, StorageProviderFactory.noConfigKeys(WorkflowStorageProvider::new));
+        return Map.of(WorkflowConfig.SCHEME, WorkflowStorageProvider.factory());
     }
 
     @Override
-    public Set<String> supportedConnectorSchemes() {
-        return SCHEMES;
+    public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+        return Map.of(WorkflowFormatReader.FORMAT, (s, blockFactory) -> new WorkflowFormatReader(blockFactory, null, null));
     }
 
     @Override
-    public Map<String, ConnectorFactory> connectors(Settings settings) {
-        return Map.of(WorkflowConfig.TYPE, new WorkflowConnectorFactory());
+    public Set<FormatSpec> formatSpecs() {
+        return Set.of(CompatFormats.spec(WorkflowFormatReader.FORMAT, WorkflowConfig.READER_KEYS));
     }
 
     @Override

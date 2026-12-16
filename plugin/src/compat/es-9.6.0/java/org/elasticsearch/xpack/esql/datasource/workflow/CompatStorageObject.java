@@ -16,12 +16,12 @@ interface CompatStorageObject extends StorageObject {
 
     @Override
     default StorageIdentity storageIdentity() {
-        // Responses change on every call, so never share cached state.
+        // Every run is new output, so never share cached state.
         return StorageIdentity.unique();
     }
 
     @Override
     default void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
-        // No byte reads, so no I/O counters to publish.
+        // Bytes come from memory (a run kept for the query), so no I/O counters to publish.
     }
 }

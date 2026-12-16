@@ -14,8 +14,12 @@ import java.util.Map;
  * CRUD-time validator for the {@code workflow} data source type. Registering it is what makes
  * {@code PUT /_query/data_source} accept {@code "type": "workflow"}. Connection settings
  * (kibana_url, TLS) usually go on the data source, the workflow settings on each dataset; any key works on either.
+ * Every dataset is stored with {@code "format": "workflow"}, which is how the file source picks
+ * {@link WorkflowFormatReader}: a {@code workflow://} resource has no file extension to go by.
  */
 final class WorkflowDataSourceValidator implements DataSourceValidator {
+
+    static final String FORMAT_KEY = "format";
 
     @Override
     public String type() {
@@ -60,6 +64,13 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         }
         if (datasetSettings != null) {
             for (Map.Entry<String, Object> e : datasetSettings.entrySet()) {
+                if (FORMAT_KEY.equals(e.getKey())) {
+                    if (WorkflowFormatReader.FORMAT.equals(e.getValue()) == false) {
+                        errors.addValidationError("[format] of a workflow dataset is always [" + WorkflowFormatReader.FORMAT + "], got ["
+                            + e.getValue() + "]");
+                    }
+                    continue;
+                }
                 if (WorkflowConfig.CONFIG_KEYS.contains(e.getKey()) == false) {
                     errors.addValidationError("unknown dataset setting [" + e.getKey() + "] for data source type [workflow]; recognised: "
                         + WorkflowConfig.CONFIG_KEYS);
@@ -77,6 +88,9 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         if (errors.validationErrors().isEmpty() == false) {
             throw errors;
         }
-        return datasetSettings == null ? Map.of() : Map.copyOf(datasetSettings);
+        // the file source picks the reader by format; there is no file extension to go by
+        Map<String, Object> out = new HashMap<>(datasetSettings == null ? Map.of() : datasetSettings);
+        out.put(FORMAT_KEY, WorkflowFormatReader.FORMAT);
+        return Map.copyOf(out);
     }
 }
