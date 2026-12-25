@@ -185,4 +185,28 @@ class KibanaClientTests {
             assertFalse(message.contains("SECRET"), message);
         }
     }
+
+    @Test
+    void aResponseOverTheSizeLimitIsRefusedNotReadWhole() {
+        int limit = KibanaClient.maxResponseBytes;
+        KibanaClient.maxResponseBytes = 1024;
+        try {
+            String atTheLimit = "{\"id\":\"wf\",\"pad\":\"" + "x".repeat(1024 - 20) + "\"}";
+            assertEquals(1024, atTheLimit.length());
+            kibana = request -> new Reply(200, atTheLimit);
+            try (KibanaClient client = client(url())) {
+                assertEquals("wf", client.workflowId());
+            }
+            // an error body counts too, and a chunked one with no Content-Length
+            for (int status : new int[] { 200, 500 }) {
+                kibana = request -> new Reply(status, "[" + "1,".repeat(100_000) + "1]");
+                try (KibanaClient client = client(url() + "/" + status)) {
+                    String message = failure(client::workflowId);
+                    assertTrue(message.contains("larger than 1024 bytes"), message);
+                }
+            }
+        } finally {
+            KibanaClient.maxResponseBytes = limit;
+        }
+    }
 }

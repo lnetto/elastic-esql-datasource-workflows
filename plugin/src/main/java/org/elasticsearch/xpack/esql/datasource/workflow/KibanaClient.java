@@ -5,6 +5,7 @@ package org.elasticsearch.xpack.esql.datasource.workflow;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -40,6 +41,12 @@ import javax.net.ssl.X509ExtendedTrustManager;
 final class KibanaClient implements AutoCloseable {
 
     static final Set<String> RUNNING = Set.of("pending", "running", "waiting", "waiting_for_input", "queued");
+
+    /**
+     * The most of a response that is read. A run's output is held in memory whole, and more than once while it is
+     * turned into rows, so there has to be a most. Not final: tests lower it.
+     */
+    static int maxResponseBytes = 100 * 1024 * 1024;
 
     /** Workflow name → id, per Kibana + space. */
     private static final Map<String, String> IDS = new ConcurrentHashMap<>();
@@ -97,7 +104,7 @@ final class KibanaClient implements AutoCloseable {
         if (cached != null) {
             return cached;
         }
-        HttpResponse<String> byId = get("/workflow/" + enc(config.workflow()), null);
+        Response byId = get("/workflow/" + enc(config.workflow()), null);
         String id = null;
         if (byId.statusCode() == 200) {
             id = config.workflow();
@@ -128,7 +135,7 @@ final class KibanaClient implements AutoCloseable {
     /** Starts a run; returns the execution id. */
     String run(String workflowId) {
         String body = Json.write(Map.of("inputs", config.inputs()));
-        HttpResponse<String> resp = send(request("/workflow/" + enc(workflowId) + "/run", null)
+        Response resp = send(request("/workflow/" + enc(workflowId) + "/run", null)
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build());
@@ -192,7 +199,10 @@ final class KibanaClient implements AutoCloseable {
         return String.valueOf(e);
     }
 
-    private HttpResponse<String> get(String path, String query) {
+    /** A response's status and its body, read up to {@link #maxResponseBytes}. */
+    record Response(int statusCode, String body) {}
+
+    private Response get(String path, String query) {
         return send(request(path, query).GET().build());
     }
 
@@ -203,9 +213,18 @@ final class KibanaClient implements AutoCloseable {
             .header("kbn-xsrf", "esql-datasource-workflow");
     }
 
-    private HttpResponse<String> send(HttpRequest req) {
+    private Response send(HttpRequest req) {
         try {
-            return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            // closing the stream before its end drops the rest of the body, unread
+            try (InputStream in = resp.body()) {
+                byte[] body = in.readNBytes(maxResponseBytes + 1);
+                if (body.length > maxResponseBytes) {
+                    throw new IllegalStateException("Kibana's response is larger than " + maxResponseBytes + " bytes, the most that "
+                        + "is read: have the workflow return less");
+                }
+                return new Response(resp.statusCode(), new String(body, StandardCharsets.UTF_8));
+            }
         } catch (IOException e) {
             String hint = "";
             for (Throwable t = e; t != null; t = t.getCause()) {
@@ -223,7 +242,7 @@ final class KibanaClient implements AutoCloseable {
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, Object> json(HttpResponse<String> resp, String what) {
+    private Map<String, Object> json(Response resp, String what) {
         if (resp.statusCode() != 200) {
             throw error(what, resp);
         }
@@ -244,7 +263,7 @@ final class KibanaClient implements AutoCloseable {
         }
     }
 
-    private Refused error(String what, HttpResponse<String> resp) {
+    private Refused error(String what, Response resp) {
         String hint = switch (resp.statusCode()) {
             case 401 -> " (the querying user's key was refused)";
             case 403 -> " (the key/user lacks the Workflows privileges in this space)";
