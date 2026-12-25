@@ -209,4 +209,25 @@ class KibanaClientTests {
             KibanaClient.maxResponseBytes = limit;
         }
     }
+
+    private static long httpClientThreads() {
+        return Thread.getAllStackTraces().keySet().stream().filter(t -> t.getName().startsWith("HttpClient-") && t.isAlive()).count();
+    }
+
+    @Test
+    void closingEndsTheHttpClientsThreads() throws InterruptedException {
+        kibana = oneWorkflow("");
+        long before = httpClientThreads();
+        KibanaClient client = client(url());
+        client.await(client.run(client.workflowId()));
+        assertTrue(httpClientThreads() > before, "the client has a selector thread while it is open");
+        client.close();
+        for (int i = 0; i < 50 && httpClientThreads() > before; i++) {
+            Thread.sleep(100);
+        }
+        assertTrue(httpClientThreads() <= before, "threads left: " + httpClientThreads() + ", before: " + before);
+        assertEquals(1, invalidated.get());
+        // kept reachable to here: an unreachable client's threads end by themselves, but only some time after a GC
+        java.lang.ref.Reference.reachabilityFence(client);
+    }
 }

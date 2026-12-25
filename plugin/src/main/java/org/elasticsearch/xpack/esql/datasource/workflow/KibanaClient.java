@@ -91,10 +91,15 @@ final class KibanaClient implements AutoCloseable {
             + (query == null ? "" : "?" + query));
     }
 
-    /** Invalidates the querying user's key. */
+    /** Invalidates the querying user's key, and ends the HTTP client: its connections and its selector thread. */
     @Override
     public void close() {
-        userKey.invalidate().run();
+        try {
+            userKey.invalidate().run();
+        } finally {
+            // otherwise they stay until a GC finds the client, one set per run
+            http.shutdownNow();
+        }
     }
 
     /** The workflow's id: the resource is tried as an id first, then matched against workflow names. */
