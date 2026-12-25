@@ -7,13 +7,16 @@ import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * CRUD-time validator for the {@code workflow} data source type. Registering it is what makes
  * {@code PUT /_query/data_source} accept {@code "type": "workflow"}. Connection settings
- * (kibana_url, TLS) usually go on the data source, the workflow settings on each dataset; any key works on either.
+ * (kibana_url, space, TLS) go on the data source only: a dataset that could set them could send the key of whoever
+ * queries it anywhere. The workflow settings go on each dataset, or on the data source as defaults.
  * Every dataset is stored with {@code "format": "workflow"}, which is how the file source picks
  * {@link WorkflowFormatReader}: a {@code workflow://} resource has no file extension to go by.
  */
@@ -31,21 +34,27 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         if (datasourceSettings == null || datasourceSettings.isEmpty()) {
             return Map.of();
         }
-        ValidationException errors = new ValidationException();
+        throwIfAny(dataSourceErrors(datasourceSettings));
         Map<String, DataSourceSetting> out = new HashMap<>();
-        for (Map.Entry<String, Object> e : datasourceSettings.entrySet()) {
-            if (WorkflowConfig.CONFIG_KEYS.contains(e.getKey()) == false) {
-                errors.addValidationError("unknown setting [" + e.getKey() + "] for data source type [workflow]; recognised: "
-                    + WorkflowConfig.CONFIG_KEYS);
-                continue;
-            }
-            // Not marked secret: on 9.5.4 secret settings reach connectors still encrypted (see README).
-            out.put(e.getKey(), new DataSourceSetting(e.getValue(), false));
-        }
-        if (errors.validationErrors().isEmpty() == false) {
-            throw errors;
-        }
+        // Not marked secret: on 9.5.4 secret settings reach connectors still encrypted (see README).
+        datasourceSettings.forEach((k, v) -> out.put(k, new DataSourceSetting(v, false)));
         return out;
+    }
+
+    /** What is wrong with a data source's settings; empty when nothing is. */
+    static List<String> dataSourceErrors(Map<String, Object> datasourceSettings) {
+        List<String> errors = new ArrayList<>();
+        for (String key : datasourceSettings.keySet()) {
+            if (WorkflowConfig.CONFIG_KEYS.contains(key) == false) {
+                errors.add("unknown setting [" + key + "] for data source type [workflow]; recognised: " + WorkflowConfig.CONFIG_KEYS);
+            }
+        }
+        try {
+            WorkflowConfig.checkTimeout(datasourceSettings);
+        } catch (IllegalArgumentException e) {
+            errors.add(e.getMessage());
+        }
+        return errors;
     }
 
     @Override
@@ -54,43 +63,61 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         String resource,
         Map<String, Object> datasetSettings
     ) {
-        ValidationException errors = new ValidationException();
-        if (WorkflowConfig.handles(resource) == false) {
-            errors.addValidationError("dataset resource must be workflow://<workflow name or id>, got [" + resource + "]");
-        }
-        Map<String, Object> merged = new HashMap<>();
+        Map<String, Object> dataSource = new HashMap<>();
         if (datasourceSettings != null) {
-            datasourceSettings.forEach((k, v) -> merged.put(k, v.rawValue()));
+            datasourceSettings.forEach((k, v) -> dataSource.put(k, v.rawValue()));
         }
-        if (datasetSettings != null) {
-            for (Map.Entry<String, Object> e : datasetSettings.entrySet()) {
-                if (FORMAT_KEY.equals(e.getKey())) {
-                    if (WorkflowFormatReader.FORMAT.equals(e.getValue()) == false) {
-                        errors.addValidationError("[format] of a workflow dataset is always [" + WorkflowFormatReader.FORMAT + "], got ["
-                            + e.getValue() + "]");
-                    }
-                    continue;
-                }
-                if (WorkflowConfig.CONFIG_KEYS.contains(e.getKey()) == false) {
-                    errors.addValidationError("unknown dataset setting [" + e.getKey() + "] for data source type [workflow]; recognised: "
-                        + WorkflowConfig.CONFIG_KEYS);
-                }
-                merged.put(e.getKey(), e.getValue());
-            }
-        }
-        if (errors.validationErrors().isEmpty()) {
-            try {
-                WorkflowConfig.parse(resource, merged);
-            } catch (IllegalArgumentException e) {
-                errors.addValidationError(e.getMessage());
-            }
-        }
-        if (errors.validationErrors().isEmpty() == false) {
-            throw errors;
-        }
+        throwIfAny(datasetErrors(dataSource, resource, datasetSettings));
         // the file source picks the reader by format; there is no file extension to go by
         Map<String, Object> out = new HashMap<>(datasetSettings == null ? Map.of() : datasetSettings);
         out.put(FORMAT_KEY, WorkflowFormatReader.FORMAT);
         return Map.copyOf(out);
+    }
+
+    /** What is wrong with a dataset of a data source with these settings; empty when nothing is. */
+    static List<String> datasetErrors(Map<String, Object> datasourceSettings, String resource, Map<String, Object> datasetSettings) {
+        List<String> errors = new ArrayList<>();
+        if (WorkflowConfig.handles(resource) == false) {
+            errors.add("dataset resource must be workflow://<workflow name or id>, got [" + resource + "]");
+        }
+        Map<String, Object> merged = new HashMap<>(datasourceSettings);
+        if (datasetSettings != null) {
+            for (Map.Entry<String, Object> e : datasetSettings.entrySet()) {
+                if (FORMAT_KEY.equals(e.getKey())) {
+                    if (WorkflowFormatReader.FORMAT.equals(e.getValue()) == false) {
+                        errors.add("[format] of a workflow dataset is always [" + WorkflowFormatReader.FORMAT + "], got [" + e.getValue()
+                            + "]");
+                    }
+                    continue;
+                }
+                if (WorkflowConfig.DATASOURCE_ONLY_KEYS.contains(e.getKey())) {
+                    errors.add("[" + e.getKey() + "] can only be set on the data source, not on a dataset: it says where Kibana is "
+                        + "and how far to trust it");
+                    continue;
+                }
+                if (WorkflowConfig.DATASET_KEYS.contains(e.getKey()) == false) {
+                    errors.add("unknown dataset setting [" + e.getKey() + "] for data source type [workflow]; recognised: "
+                        + WorkflowConfig.DATASET_KEYS);
+                }
+                merged.put(e.getKey(), e.getValue());
+            }
+        }
+        if (errors.isEmpty()) {
+            try {
+                WorkflowConfig.checkTimeout(datasetSettings == null ? Map.of() : datasetSettings);
+                WorkflowConfig.parse(resource, merged);
+            } catch (IllegalArgumentException e) {
+                errors.add(e.getMessage());
+            }
+        }
+        return errors;
+    }
+
+    private static void throwIfAny(List<String> errors) {
+        if (errors.isEmpty() == false) {
+            ValidationException e = new ValidationException();
+            e.addValidationErrors(errors);
+            throw e;
+        }
     }
 }

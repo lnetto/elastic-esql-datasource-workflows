@@ -39,7 +39,7 @@ public class WorkflowDataSourcePlugin extends Plugin implements DataSourcePlugin
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
-        WorkflowNode.init(services.threadPool().getThreadContext(), services.xContentRegistry());
+        WorkflowNode.init(services.threadPool().getThreadContext(), services.xContentRegistry(), services.clusterService());
         return List.of();
     }
 

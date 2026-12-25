@@ -61,7 +61,9 @@ public final class WorkflowStorageProvider implements CompatStorageProvider {
         WorkflowConfig parsed;
         try {
             parsed = WorkflowConfig.parse(path.toString(), config);
-        } catch (IllegalArgumentException e) {
+            // before anything is run or any key made: the Kibana must be one a data source names
+            parsed.requireDataSource(WorkflowNode.dataSources());
+        } catch (IllegalArgumentException | IllegalStateException e) {
             throw CompatErrors.failed(path, 0, e.getMessage());
         }
         return new RunObject(path, parsed, length, lastModified);
