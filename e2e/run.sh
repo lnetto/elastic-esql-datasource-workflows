@@ -3,8 +3,9 @@
 #   e2e/run.sh                 every release from minEsVersion on, with the published zips
 #   e2e/run.sh --local 9.6.0   one version, built from this checkout
 # Creates workflows in Kibana (offline ones: data.set steps, no internet), then the data source, the datasets and the
-# queries exactly as the README says, and checks rows and values, one run per query, runs as the querying user, and
-# the short-lived API key. Needs Docker, jq and gh.
+# queries exactly as the README says, and checks rows and values, one run per query, runs as the querying user, the
+# short-lived API key (and its role descriptors), which Kibana URLs the cluster allows, and a cancelled query.
+# Needs Docker, jq and gh.
 ZIP_PREFIX=esql-datasource-workflow
 source "$(dirname "$0")/lib.sh"
 
@@ -41,6 +42,12 @@ workflow_update() {  # workflow_update <id> <yaml>
 }
 runs() {  # runs <workflow id>: how many times it has run
   kb GET "/api/workflows/workflow/$1/executions?size=100" | jq -r '.total // .'
+}
+keys() {  # how many API keys the plugin has made so far
+  es GET '/_security/api_key?name=esql-datasource-workflow' | jq -r '.api_keys | length'
+}
+setting() {  # setting <name> <json value>: a cluster setting (null puts the default back)
+  es PUT /_cluster/settings "{\"persistent\":{\"$1\":$2}}" | jq -r '.acknowledged // .error.reason // .'
 }
 dataset() {  # dataset <name> <json body>
   es PUT "/_query/dataset/$1" "$2" | jq -r '.acknowledged // .'
@@ -206,6 +213,11 @@ test_version() {
   local body
   body=$(awk '/^## 2\./,/^## 3\./' "$REPO_DIR/README.md" | awk '/^PUT _query\/data_source\/workflows/{getline; print; exit}' \
     | sed 's#"kibana_url":"[^"]*"#"kibana_url":"http://kibana:5601"#')
+  # this Kibana is http, which sends the querying user's key in clear text: refused until the cluster allows it
+  check "http kibana_url refused by default, naming the setting" "~\[kibana_url\] must be https.*esql\.datasource\.workflows\.allow_insecure_http" \
+    "$(es PUT /_query/data_source/workflows "$body" | jq -r '.error.reason // .error // .')"
+  check "http kibana_url: no data source made" "404" "$(es GET /_query/data_source/workflows '' -o /dev/null -w '%{http_code}')"
+  check "allow_insecure_http set through the cluster settings API" "true" "$(setting esql.datasource.workflows.allow_insecure_http true)"
   check "create data source (README)" "true" "$(es PUT /_query/data_source/workflows "$body" | jq -r '.acknowledged // .')"
 
   # README "4. Create the datasets", as written
@@ -313,6 +325,70 @@ test_version() {
   check "dataset setting kibana_url refused" "~\[kibana_url\] can only be set on the data source" \
     "$(es PUT /_query/dataset/wf_redirect '{"data_source":"workflows","resource":"workflow://e2e-nested","settings":{"kibana_url":"http://127.0.0.1:1"}}' | jq -r '.error.reason // .error // .')"
   check "dataset setting kibana_url: no dataset made" "404" "$(es GET /_query/dataset/wf_redirect '' -o /dev/null -w '%{http_code}')"
+
+  # which Kibana the key may be sent to is the cluster's to limit: when a data source is created, and again per query
+  local made
+  check "allowed_kibana_hosts: a pattern that is no host is refused" "~allowed_kibana_hosts" \
+    "$(setting esql.datasource.workflows.allowed_kibana_hosts '["https://kibana"]')"
+  check "allowed_kibana_hosts set to another host" "true" "$(setting esql.datasource.workflows.allowed_kibana_hosts '["*.kb.example.com","kb.example.com:9243"]')"
+  check "data source on a host not allowed: refused" "~\[kibana_url\] host \[kibana:5601\] is not one this cluster allows.*allowed_kibana_hosts" \
+    "$(es PUT /_query/data_source/workflows_elsewhere '{"type":"workflow","settings":{"kibana_url":"http://kibana:5601"}}' | jq -r '.error.reason // .error // .')"
+  check "data source on an allowed host: accepted" "true" \
+    "$(es PUT /_query/data_source/workflows_allowed '{"type":"workflow","settings":{"kibana_url":"https://a.kb.example.com"}}' | jq -r '.acknowledged // .')"
+  es DELETE /_query/data_source/workflows_allowed >/dev/null
+  made=$(keys)
+  r=$(esql 'FROM wf_es_eol | LIMIT 1')
+  check "query of a data source whose host is no longer allowed: refused" "~is not one this cluster allows.*allowed_kibana_hosts" "$(err <<<"$r")"
+  check "host not allowed: no API key made" "$made" "$(keys)"
+  check "allowed_kibana_hosts naming this Kibana" "true" "$(setting esql.datasource.workflows.allowed_kibana_hosts '["kibana:5601"]')"
+  r=$(esql 'FROM wf_es_eol | STATS n = COUNT(*)')
+  check "query with the host allowed again" "8" "$(col n <<<"$r")$(err <<<"$r")"
+  check "allowed_kibana_hosts back to any host" "true" "$(setting esql.datasource.workflows.allowed_kibana_hosts null)"
+  check "allow_insecure_http back to false" "true" "$(setting esql.datasource.workflows.allow_insecure_http null)"
+  made=$(keys)
+  r=$(esql 'FROM wf_es_eol | LIMIT 1')
+  check "query of an http data source once http is no longer allowed: refused" "~must be https.*allow_insecure_http" "$(err <<<"$r")"
+  check "http not allowed: no API key made" "$made" "$(keys)"
+  check "allow_insecure_http on again" "true" "$(setting esql.datasource.workflows.allow_insecure_http true)"
+
+  # the key can be limited by the data source (README "Security", as written but for the URL)
+  body=$(awk '/^ *PUT _query\/data_source\/workflows_limited/{inside=1; next} /^ *```/{inside=0} inside' "$REPO_DIR/README.md" \
+    | jq -c '.settings.kibana_url = "http://kibana:5601"')
+  check "README's key_role_descriptors example is JSON" "run-workflows" "$(jq -r '.settings.key_role_descriptors | keys[0]' <<<"$body")"
+  check "create data source with key_role_descriptors (README)" "true" "$(es PUT /_query/data_source/workflows_limited "$body" | jq -r '.acknowledged // .')"
+  dataset wf_limited '{"data_source":"workflows_limited","resource":"workflow://e2e-nested"}' >/dev/null
+  r=$(esql 'FROM wf_limited | STATS n = COUNT(*)')
+  check "limited key: the README's descriptors are enough to run a workflow" "3" "$(col n <<<"$r")$(err <<<"$r")"
+  check "key_role_descriptors with nothing for Kibana: data source accepted" "true" \
+    "$(es PUT /_query/data_source/workflows_nokibana '{"type":"workflow","settings":{"kibana_url":"http://kibana:5601","key_role_descriptors":{"indices-only":{"indices":[{"names":["logs-*"],"privileges":["read"]}]}}}}' | jq -r '.acknowledged // .')"
+  dataset wf_nokibana '{"data_source":"workflows_nokibana","resource":"workflow://e2e-nested"}' >/dev/null
+  r=$(esql 'FROM wf_nokibana | LIMIT 1')
+  check "limited key without Kibana privileges: Kibana refuses it, though the user is a superuser" "~Kibana .* failed: HTTP 40[13]" "$(err <<<"$r")"
+  check "key_role_descriptors that are no role descriptors: refused" "~\[key_role_descriptors\]" \
+    "$(es PUT /_query/data_source/workflows_badkey '{"type":"workflow","settings":{"kibana_url":"http://kibana:5601","key_role_descriptors":{"a":{"indexes":[]}}}}' | jq -r '.error.reason // .error // .')"
+  check "dataset setting key_role_descriptors refused" "~\[key_role_descriptors\] can only be set on the data source" \
+    "$(es PUT /_query/dataset/wf_widen '{"data_source":"workflows_limited","resource":"workflow://e2e-nested","settings":{"key_role_descriptors":{"all":{"cluster":["all"]}}}}' | jq -r '.error.reason // .error // .')"
+
+  # a cancelled query stops waiting, cancels its run in Kibana and gives up its key
+  dataset wf_cancel '{"data_source":"workflows","resource":"workflow://e2e-slow"}' >/dev/null
+  before=$(runs "$id_slow")
+  esql 'FROM wf_cancel | LIMIT 1' >"$WORK/cancelled.json" &
+  local query=$! started=$SECONDS
+  sleep 8   # the run has started and is in its 20s wait
+  check "cancelled query: its run had started" "$((before + 1))" "$(runs "$id_slow")"
+  es POST '/_tasks/_cancel?actions=indices:data/read/esql*' >/dev/null
+  wait "$query" || true
+  check "cancelled query: answers at once, not after the run's 20s" "yes" "$([ $((SECONDS - started)) -lt 15 ] && echo yes || echo "after $((SECONDS - started))s")"
+  check "cancelled query: says so" "~[Cc]ancel" "$(err <"$WORK/cancelled.json")"
+  got=""
+  for i in $(seq 1 10); do
+    got=$(kb GET "/api/workflows/workflow/$id_slow/executions?size=1" | jq -r '.results[0].status // .')
+    [[ "$got" =~ ^cancel ]] && break
+    sleep 1
+  done
+  check "cancelled query: Kibana cancelled the run" "~^cancel" "$got"
+  check "cancelled query: its API key is invalidated" "0" \
+    "$(es GET '/_security/api_key?name=esql-datasource-workflow' | jq -r '[.api_keys[] | select(.invalidated | not)] | length')"
 
   # runs as the querying user (README "2. Create the data source")
   local es_part='{"cluster":["manage_own_api_key"],"indices":[{"names":["wf_*"],"privileges":["read"]}]}'

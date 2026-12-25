@@ -4,6 +4,8 @@
 package org.elasticsearch.xpack.esql.datasource.workflow;
 
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.plugins.ActionPlugin;
@@ -37,9 +39,41 @@ public class WorkflowDataSourcePlugin extends Plugin implements DataSourcePlugin
 
     private static final Set<String> SCHEMES = Set.of(WorkflowConfig.SCHEME);
 
+    /**
+     * The Kibana hosts a data source may name ({@link KibanaUrlPolicy}); empty allows any. Dynamic, so it can be set
+     * with the cluster settings API where elasticsearch.yml is out of reach. A pattern that isn't a host is refused
+     * when the setting is set.
+     */
+    static final Setting<List<String>> ALLOWED_KIBANA_HOSTS = Setting.listSetting(
+        KibanaUrlPolicy.ALLOWED_HOSTS_SETTING,
+        List.of(),
+        pattern -> {
+            KibanaUrlPolicy.HostPattern.parse(pattern);
+            return pattern;
+        },
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /** Whether a data source's {@code kibana_url} may be http, which sends the querying user's key in clear text. */
+    static final Setting<Boolean> ALLOW_INSECURE_HTTP = Setting.boolSetting(
+        KibanaUrlPolicy.ALLOW_INSECURE_HTTP_SETTING,
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    @Override
+    public List<Setting<?>> getSettings() {
+        return List.of(ALLOWED_KIBANA_HOSTS, ALLOW_INSECURE_HTTP);
+    }
+
     @Override
     public Collection<?> createComponents(PluginServices services) {
         WorkflowNode.init(services.threadPool().getThreadContext(), services.xContentRegistry(), services.clusterService());
+        ClusterSettings clusterSettings = services.clusterService().getClusterSettings();
+        clusterSettings.initializeAndWatch(ALLOWED_KIBANA_HOSTS, WorkflowNode::allowedKibanaHosts);
+        clusterSettings.initializeAndWatch(ALLOW_INSECURE_HTTP, WorkflowNode::allowInsecureHttp);
         return List.of();
     }
 

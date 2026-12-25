@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -74,6 +75,90 @@ class WorkflowConfigTests {
         assertThrows(IllegalArgumentException.class, () -> ok.requireDataSource(List.of()));
         // a data source with no usable kibana_url is nobody's connection
         assertThrows(IllegalArgumentException.class, () -> ok.requireDataSource(List.of(Map.of("space", "default"))));
+    }
+
+    private static final Map<String, Object> RUN_ONLY = Map.of("run-workflows", Map.of(
+        "indices", List.of(Map.of("names", List.of("logs-*"), "privileges", List.of("read"))),
+        "applications", List.of(Map.of("application", "kibana-.kibana", "privileges", List.of("feature_workflowsManagement.workflow_execute"),
+            "resources", List.of("*")))
+    ));
+
+    @Test
+    void keyRoleDescriptorsAreAnObjectOfRoleDescriptorsOrAStringHoldingOne() {
+        assertNull(WorkflowConfig.parse("workflow://wf", DATA_SOURCE).keyRoleDescriptors());
+        assertNull(WorkflowConfig.roleDescriptors(null));
+        assertNull(WorkflowConfig.roleDescriptors(" "));
+
+        Map<String, Object> asObject = WorkflowConfig.roleDescriptors(RUN_ONLY);
+        Map<String, Object> asString = WorkflowConfig.roleDescriptors(Json.write(RUN_ONLY));
+        assertEquals(asObject, asString);
+        assertEquals(RUN_ONLY, asObject);
+        assertEquals(asObject, WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", "https://kb.example.com", "key_role_descriptors",
+            Json.write(RUN_ONLY))).keyRoleDescriptors());
+        // a role with no privileges is a valid way to say "nothing"
+        assertEquals(Map.of("nothing", Map.of()), WorkflowConfig.roleDescriptors("{\"nothing\":{}}"));
+
+        for (Object bad : List.of(
+            "{}",                                           // limits nothing, though it looks as if it did
+            Map.of(),
+            "not json",
+            "{\"a\":",
+            "[]",
+            "\"a string\"",
+            5,
+            List.of(RUN_ONLY),
+            "{\"a\":[]}",                                    // a role is an object
+            "{\"a\":\"superuser\"}",
+            "{\"a\":{\"indexes\":[]}}",                       // a typo, not a field of a role descriptor
+            "{\"a\":{\"cluster\":\"all\"}}",                   // a list of strings
+            "{\"a\":{\"cluster\":[1]}}",
+            "{\"a\":{\"indices\":{\"names\":[\"*\"]}}}",        // a list of objects
+            "{\"a\":{\"applications\":[\"kibana-.kibana\"]}}"
+        )) {
+            String message = assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.roleDescriptors(bad), String.valueOf(bad))
+                .getMessage();
+            assertTrue(message.contains("[key_role_descriptors]"), message);
+            // refused when the data source is created, not only when it is first used
+            assertEquals(1, WorkflowDataSourceValidator.dataSourceErrors(Map.of("kibana_url", "https://kb.example.com",
+                "key_role_descriptors", bad)).size(), String.valueOf(bad));
+        }
+        assertEquals(List.of(), WorkflowDataSourceValidator.dataSourceErrors(Map.of("kibana_url", "https://kb.example.com",
+            "key_role_descriptors", RUN_ONLY)));
+        assertEquals(List.of(), WorkflowDataSourceValidator.dataSourceErrors(Map.of("kibana_url", "https://kb.example.com",
+            "key_role_descriptors", Json.write(RUN_ONLY))));
+    }
+
+    @Test
+    void keyRoleDescriptorsAreTheDataSourcesAlone() {
+        // under the data source's envelope a dataset's are ignored
+        assertNull(WorkflowConfig.parse("workflow://wf", Map.of(WorkflowConfig.DATASOURCE_ENVELOPE_KEY, DATA_SOURCE,
+            "key_role_descriptors", RUN_ONLY)).keyRoleDescriptors());
+        Map<String, Object> limited = Map.of("kibana_url", "https://kb.example.com", "key_role_descriptors", RUN_ONLY);
+        assertEquals(RUN_ONLY, WorkflowConfig.parse("workflow://wf", Map.of(WorkflowConfig.DATASOURCE_ENVELOPE_KEY, limited))
+            .keyRoleDescriptors());
+
+        // flattened, as the storage provider gets them: they must be those of a data source with the same connection
+        WorkflowConfig c = WorkflowConfig.parse("workflow://wf", limited);
+        c.requireDataSource(List.of(DATA_SOURCE, limited));
+        // however the data source holds them
+        c.requireDataSource(List.of(Map.of("kibana_url", "https://kb.example.com", "key_role_descriptors", Json.write(RUN_ONLY))));
+        // a dataset can't drop them, add them, or swap them for others
+        assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.parse("workflow://wf", DATA_SOURCE).requireDataSource(
+            List.of(limited)));
+        assertThrows(IllegalArgumentException.class, () -> c.requireDataSource(List.of(DATA_SOURCE)));
+        assertThrows(IllegalArgumentException.class, () -> c.requireDataSource(List.of(Map.of("kibana_url", "https://kb.example.com",
+            "key_role_descriptors", Map.of("other", Map.of("cluster", List.of("all")))))));
+
+        List<String> errors = WorkflowDataSourceValidator.datasetErrors(DATA_SOURCE, "workflow://wf", Map.of("key_role_descriptors",
+            RUN_ONLY));
+        assertTrue(errors.stream().anyMatch(e -> e.contains("[key_role_descriptors] can only be set on the data source")),
+            errors.toString());
+        assertEquals(List.of(), WorkflowDataSourceValidator.datasetErrors(limited, "workflow://wf", Map.of("path", "rows")));
+
+        // runs made with different keys are different runs
+        assertFalse(c.runKey().equals(WorkflowConfig.parse("workflow://wf", DATA_SOURCE).runKey()));
+        assertEquals(c.runKey(), WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", "https://kb.example.com",
+            "key_role_descriptors", Json.write(RUN_ONLY))).runKey());
     }
 
     @Test

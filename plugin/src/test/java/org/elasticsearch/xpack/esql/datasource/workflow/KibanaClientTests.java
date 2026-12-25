@@ -19,6 +19,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -39,6 +42,11 @@ class KibanaClientTests {
     /** What the server answers a request ("METHOD raw-path?raw-query") with. */
     private volatile Function<String, Reply> kibana = request -> new Reply(404, "{\"message\":\"Not Found\"}");
 
+    record Redirect(int status, String location) {}
+
+    /** When set, what the server answers every request with instead. */
+    private volatile Redirect redirect;
+
     @BeforeEach
     void startServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -47,6 +55,13 @@ class KibanaClientTests {
             String request = exchange.getRequestMethod() + " " + uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
             requests.add(request);
             exchange.getRequestBody().readAllBytes();
+            Redirect to = redirect;
+            if (to != null) {
+                exchange.getResponseHeaders().add("Location", to.location());
+                exchange.sendResponseHeaders(to.status(), -1);
+                exchange.close();
+                return;
+            }
             Reply reply = kibana.apply(request);
             byte[] body = reply.body().getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(reply.status(), body.length == 0 ? -1 : body.length);
@@ -121,7 +136,7 @@ class KibanaClientTests {
     void aQueryInTheBaseUrlNeverBecomesTheRequest() {
         // parse refuses such a URL; even if one got here, only its scheme, host, port and path are used
         WorkflowConfig config = new WorkflowConfig("workflow://wf", "wf", URI.create(url() + "/_search?x="), "default", Map.of(), null,
-            null, true, null, Duration.ofSeconds(5));
+            null, true, null, Duration.ofSeconds(5), null);
         try (KibanaClient client = client(config)) {
             assertThrows(RuntimeException.class, client::workflowId);
         }
@@ -208,6 +223,195 @@ class KibanaClientTests {
         } finally {
             KibanaClient.maxResponseBytes = limit;
         }
+    }
+
+    @Test
+    void aRedirectIsNeverFollowed() throws IOException {
+        // a second server stands in for wherever a redirect points: the user's key must never reach it
+        List<String> elsewhere = new CopyOnWriteArrayList<>();
+        HttpServer other = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        other.createContext("/", exchange -> {
+            elsewhere.add(exchange.getRequestMethod() + " " + exchange.getRequestURI() + " " + exchange.getRequestHeaders().getFirst(
+                "Authorization"));
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        other.start();
+        try {
+            String target = "http://127.0.0.1:" + other.getAddress().getPort() + "/api/workflows/workflow/wf";
+            for (int status : new int[] { 301, 302, 303, 307, 308 }) {
+                redirect = new Redirect(status, target);
+                requests.clear();
+                try (KibanaClient client = client(url())) {
+                    KibanaClient.Refused refused = assertThrows(KibanaClient.Refused.class, client::workflowId);
+                    assertEquals(status, refused.status);
+                }
+                assertEquals(List.of("GET /api/workflows/workflow/wf"), requests);
+            }
+            assertEquals(List.of(), elsewhere);
+        } finally {
+            redirect = null;
+            other.stop(0);
+        }
+    }
+
+    /** A Kibana whose run {@code e1} of {@code wf} never ends, and that takes a cancel call for it. */
+    private static Function<String, Reply> neverEnding() {
+        return request -> {
+            if (request.equals("GET /api/workflows/workflow/wf")) {
+                return new Reply(200, "{\"id\":\"wf\",\"name\":\"wf\"}");
+            }
+            if (request.equals("POST /api/workflows/workflow/wf/run")) {
+                return new Reply(200, "{\"workflowExecutionId\":\"e1\"}");
+            }
+            if (request.equals("GET /api/workflows/executions/e1?includeOutput=true")) {
+                return new Reply(200, "{\"status\":\"running\"}");
+            }
+            if (request.equals("POST /api/workflows/executions/e1/cancel")) {
+                return new Reply(200, "");
+            }
+            return new Reply(404, "{\"message\":\"Not Found\"}");
+        };
+    }
+
+    @Test
+    void aCancelledQueryStopsWaitingCancelsTheRunAndGivesUpItsKey() {
+        kibana = neverEnding();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        // what the run's key was still good for when Kibana was asked to cancel: the call is made with it
+        AtomicInteger invalidatedBeforeCancel = new AtomicInteger(-1);
+        Function<String, Reply> inner = kibana;
+        kibana = request -> {
+            if (request.endsWith("/cancel")) {
+                invalidatedBeforeCancel.set(invalidated.get());
+            }
+            return inner.apply(request);
+        };
+        // a timeout of 60s: only the cancellation can end this wait in time
+        WorkflowConfig config = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url(), "timeout", 60));
+        KibanaClient client = new KibanaClient(config, () -> new KibanaClient.Key("ApiKey test", invalidated::incrementAndGet),
+            cancelled::get);
+        long start = System.nanoTime();
+        try (client) {
+            String run = client.run(client.workflowId());
+            new Thread(() -> {
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException e) {
+                    // cancel at once
+                }
+                cancelled.set(true);
+            }).start();
+            KibanaClient.Cancelled e = assertThrows(KibanaClient.Cancelled.class, () -> client.await(run));
+            assertTrue(e.getMessage().contains("query cancelled while workflow [wf] run e1 was running"), e.getMessage());
+        }
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(millis < 5_000, "took " + millis + " ms");
+        assertEquals("POST /api/workflows/executions/e1/cancel", requests.get(requests.size() - 1));
+        assertEquals(1, requests.stream().filter(r -> r.endsWith("/cancel")).count());
+        assertEquals(0, invalidatedBeforeCancel.get(), "the run is cancelled with the key, so before the key is invalidated");
+        assertEquals(1, invalidated.get());
+    }
+
+    @Test
+    void aCancelledQueryDoesNotWaitForAKibanaThatDoesNotAnswer() throws InterruptedException {
+        CountDownLatch release = new CountDownLatch(1);
+        kibana = request -> {
+            try {
+                release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new Reply(200, "{\"id\":\"wf\"}");
+        };
+        AtomicBoolean cancelled = new AtomicBoolean();
+        long start = System.nanoTime();
+        try (KibanaClient client = new KibanaClient(WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url(), "timeout", 60)),
+            () -> new KibanaClient.Key("ApiKey test", invalidated::incrementAndGet), cancelled::get)) {
+            new Thread(() -> {
+                while (requests.isEmpty()) {
+                    Thread.onSpinWait();
+                }
+                cancelled.set(true);
+            }).start();
+            assertThrows(KibanaClient.Cancelled.class, client::workflowId);
+        } finally {
+            release.countDown();
+        }
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertTrue(millis < 5_000, "took " + millis + " ms");
+        // no run was started, so there is none to cancel
+        assertEquals(List.of("GET /api/workflows/workflow/wf"), requests);
+        assertEquals(1, invalidated.get());
+    }
+
+    @Test
+    void anInterruptedWaitEndsAsCancelledAndStillCancelsTheRun() {
+        kibana = neverEnding();
+        WorkflowConfig config = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url(), "timeout", 60));
+        Thread waiting = Thread.currentThread();
+        try (KibanaClient client = client(config)) {
+            String run = client.run(client.workflowId());
+            new Thread(() -> {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    // interrupt at once
+                }
+                waiting.interrupt();
+            }).start();
+            assertThrows(KibanaClient.Cancelled.class, () -> client.await(run));
+            assertTrue(Thread.currentThread().isInterrupted(), "the interrupt is kept for the caller");
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals("POST /api/workflows/executions/e1/cancel", requests.get(requests.size() - 1));
+        assertEquals(1, invalidated.get());
+    }
+
+    @Test
+    void aQueryAlreadyCancelledMakesNoKeyAndCallsNothing() {
+        AtomicInteger keys = new AtomicInteger();
+        WorkflowConfig config = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url(), "timeout", 5));
+        assertThrows(KibanaClient.Cancelled.class, () -> new KibanaClient(config, () -> {
+            keys.incrementAndGet();
+            return new KibanaClient.Key("ApiKey test", invalidated::incrementAndGet);
+        }, () -> true));
+        assertEquals(0, keys.get());
+        assertEquals(List.of(), requests);
+    }
+
+    @Test
+    void aKeyThatCannotBeMadeLeavesNoHttpClientBehind() throws InterruptedException {
+        long before = httpClientThreads();
+        WorkflowConfig config = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url(), "timeout", 5));
+        for (int i = 0; i < 5; i++) {
+            assertThrows(IllegalStateException.class, () -> new KibanaClient(config, () -> {
+                throw new IllegalStateException("couldn't create an API key");
+            }));
+        }
+        for (int i = 0; i < 50 && httpClientThreads() > before; i++) {
+            Thread.sleep(100);
+        }
+        assertTrue(httpClientThreads() <= before, "threads left: " + httpClientThreads() + ", before: " + before);
+    }
+
+    @Test
+    void forAQueryTheUrlIsCheckedBeforeAKeyIsMade() {
+        // no node here, so making a key would fail with "isn't initialised": the URL's refusal must come first
+        WorkflowConfig http = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url()));
+        String message = assertThrows(IllegalArgumentException.class, () -> KibanaClient.forQuery(http, () -> false)).getMessage();
+        assertTrue(message.contains(KibanaUrlPolicy.ALLOW_INSECURE_HTTP_SETTING), message);
+
+        WorkflowNode.allowedKibanaHosts(List.of("kb.example.com"));
+        try {
+            WorkflowConfig elsewhere = WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", "https://attacker.example.com"));
+            message = assertThrows(IllegalArgumentException.class, () -> KibanaClient.forQuery(elsewhere, () -> false)).getMessage();
+            assertTrue(message.contains(KibanaUrlPolicy.ALLOWED_HOSTS_SETTING), message);
+        } finally {
+            WorkflowNode.allowedKibanaHosts(List.of());
+        }
+        assertEquals(List.of(), requests);
     }
 
     private static long httpClientThreads() {

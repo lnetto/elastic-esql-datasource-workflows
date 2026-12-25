@@ -94,9 +94,14 @@ final class WorkflowRuns {
         }
     }
 
-    /** Runs the workflow as the querying user, waits for it, and returns the chosen step's output as JSON. */
+    /**
+     * Runs the workflow as the querying user, waits for it, and returns the chosen step's output as JSON. However the
+     * wait ends (output, a failed run, the timeout, the query's cancellation), closing the client invalidates the
+     * user's key and ends the HTTP client. Runs on the thread Elasticsearch reads the dataset on, which is where
+     * {@link QueryCancellation} can tell whether the query was cancelled.
+     */
     static byte[] runNow(WorkflowConfig config) {
-        try (KibanaClient client = new KibanaClient(config)) {
+        try (KibanaClient client = KibanaClient.forQuery(config, QueryCancellation::isCancelled)) {
             Map<String, Object> exec = client.await(client.run(client.workflowId()));
             return Json.write(WorkflowOutput.stepOutput(exec, config.step())).getBytes(StandardCharsets.UTF_8);
         }

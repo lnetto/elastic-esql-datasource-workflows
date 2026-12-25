@@ -22,7 +22,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -38,7 +43,12 @@ import javax.net.ssl.X509ExtendedTrustManager;
  *   <li>{@code GET  /api/workflows/workflow/{id}} and {@code GET /api/workflows}: name → id</li>
  *   <li>{@code POST /api/workflows/workflow/{id}/run}: start a run with the dataset's inputs</li>
  *   <li>{@code GET  /api/workflows/executions/{id}?includeOutput=true}: status, then every step's output</li>
+ *   <li>{@code POST /api/workflows/executions/{id}/cancel}: when the query is cancelled while its run is waited for</li>
  * </ul>
+ * Redirects are never followed: one would carry the querying user's key to wherever Kibana's answer pointed.
+ *
+ * <p>Every wait (for a response, between polls) looks at {@code cancelled} at least every {@link #CANCEL_CHECK_MILLIS}
+ * and ends with {@link Cancelled} once it is true.
  */
 final class KibanaClient implements AutoCloseable {
 
@@ -63,6 +73,12 @@ final class KibanaClient implements AutoCloseable {
 
     static LongSupplier clock = System::currentTimeMillis;
 
+    /** How often a wait looks at whether the query was cancelled. */
+    static final long CANCEL_CHECK_MILLIS = 100;
+
+    /** The longest the call that cancels a run may take: the query is already over, so nothing waits long for it. */
+    static final java.time.Duration CANCEL_RUN_TIMEOUT = java.time.Duration.ofSeconds(5);
+
     /** What Kibana is called with, and how to give it up when the run is over. */
     record Key(String authorization, Runnable invalidate) {}
 
@@ -70,23 +86,41 @@ final class KibanaClient implements AutoCloseable {
     private final HttpClient http;
     private final String authorization;
     private final Key userKey;
+    private final BooleanSupplier cancelled;
 
-    KibanaClient(WorkflowConfig config) {
-        this(config, () -> {
-            UserKey key = UserKey.create(config.timeout());
+    /** For a query: the key is the querying user's, and the waits end when the query is cancelled. */
+    static KibanaClient forQuery(WorkflowConfig config, BooleanSupplier cancelled) {
+        return new KibanaClient(config, () -> {
+            // the last thing before a key exists: the URL it is for must be one this cluster allows
+            WorkflowNode.urlPolicy().check(config.kibanaUrl());
+            UserKey key = UserKey.create(config.timeout(), config.keyRoleDescriptors());
             return new Key(key.authorization(), key::close);
-        });
+        }, cancelled);
     }
 
     KibanaClient(WorkflowConfig config, Supplier<Key> key) {
+        this(config, key, () -> false);
+    }
+
+    KibanaClient(WorkflowConfig config, Supplier<Key> key, BooleanSupplier cancelled) {
         this.config = config;
+        this.cancelled = cancelled;
+        if (cancelled.getAsBoolean()) {
+            throw new Cancelled("query cancelled before workflow [" + config.workflow() + "] was run");
+        }
         HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(30)).followRedirects(HttpClient.Redirect.NEVER);
         if (config.kibanaUrl().getScheme().equals("https")) {
             b.sslContext(sslContext(config));
         }
         this.http = b.build();
-        // Kibana is always called as the user running the query, with a key made for this call
-        this.userKey = key.get();
+        try {
+            // Kibana is always called as the user running the query, with a key made for this call
+            this.userKey = key.get();
+        } catch (RuntimeException | Error e) {
+            // no key, so nothing will close this client: end its threads here
+            http.shutdownNow();
+            throw e;
+        }
         this.authorization = userKey.authorization();
     }
 
@@ -186,8 +220,20 @@ final class KibanaClient implements AutoCloseable {
         return id.toString();
     }
 
-    /** Polls until the run ends; returns it with every step's output. Throws if it didn't complete. */
+    /**
+     * Polls until the run ends; returns it with every step's output. Throws if it didn't complete. If the query is
+     * cancelled first, asks Kibana to cancel the run (best effort) and throws {@link Cancelled}.
+     */
     Map<String, Object> await(String executionId) {
+        try {
+            return poll(executionId);
+        } catch (Cancelled e) {
+            cancelRun(executionId);
+            throw e;
+        }
+    }
+
+    private Map<String, Object> poll(String executionId) {
         long deadline = System.nanoTime() + config.timeout().toNanos();
         long sleep = 100;
         while (true) {
@@ -205,12 +251,42 @@ final class KibanaClient implements AutoCloseable {
                     + config.timeout().toSeconds() + "s (raise [timeout])");
             }
             try {
-                Thread.sleep(sleep);
+                for (long slept = 0; slept < sleep; slept += CANCEL_CHECK_MILLIS) {
+                    if (cancelled.getAsBoolean()) {
+                        throw new Cancelled("query cancelled while workflow [" + config.workflow() + "] run " + executionId + " was "
+                            + status);
+                    }
+                    Thread.sleep(Math.min(CANCEL_CHECK_MILLIS, sleep - slept));
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("interrupted waiting for workflow [" + config.workflow() + "]", e);
+                throw new Cancelled("interrupted waiting for workflow [" + config.workflow() + "] run " + executionId);
             }
             sleep = Math.min(sleep * 2, 500);
+        }
+    }
+
+    /**
+     * Asks Kibana to cancel a run nobody waits for any more. Best effort and short: whatever happens, the key the run
+     * holds is invalidated next ({@link #close}). Made with that key, so before it is closed.
+     */
+    private void cancelRun(String executionId) {
+        // the waiting thread may have been interrupted; this call must still be made
+        boolean interrupted = Thread.interrupted();
+        try {
+            HttpRequest req = request("/executions/" + enc(executionId) + "/cancel", null)
+                .timeout(CANCEL_RUN_TIMEOUT)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+            http.sendAsync(req, HttpResponse.BodyHandlers.discarding()).get(CANCEL_RUN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        } catch (ExecutionException | TimeoutException | RuntimeException e) {
+            // ponytail: Kibana lets the run go on, without its key
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -250,9 +326,33 @@ final class KibanaClient implements AutoCloseable {
             .header("kbn-xsrf", "esql-datasource-workflow");
     }
 
+    /** Waits for the response, looking every {@link #CANCEL_CHECK_MILLIS} at whether the query was cancelled. */
+    private HttpResponse<InputStream> exchange(HttpRequest req) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<InputStream>> pending = http.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream());
+        try {
+            while (true) {
+                try {
+                    return pending.get(CANCEL_CHECK_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (cancelled.getAsBoolean()) {
+                        throw new Cancelled("query cancelled while calling Kibana for workflow [" + config.workflow() + "]");
+                    }
+                }
+            }
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException io) {
+                throw io;
+            }
+            throw new IllegalStateException("calling Kibana " + config.kibanaUrl() + " failed: " + e.getCause(), e.getCause());
+        } finally {
+            // ends the exchange when the wait ended early (cancelled, interrupted); nothing to do once it is done
+            pending.cancel(true);
+        }
+    }
+
     private Response send(HttpRequest req) {
         try {
-            HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> resp = exchange(req);
             // closing the stream before its end drops the rest of the body, unread
             try (InputStream in = resp.body()) {
                 byte[] body = in.readNBytes(maxResponseBytes + 1);
@@ -274,7 +374,7 @@ final class KibanaClient implements AutoCloseable {
             throw new IllegalStateException("Kibana " + config.kibanaUrl() + " unreachable" + hint + ": " + e, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted calling Kibana " + config.kibanaUrl(), e);
+            throw new Cancelled("interrupted calling Kibana " + config.kibanaUrl());
         }
     }
 
@@ -297,6 +397,13 @@ final class KibanaClient implements AutoCloseable {
         Refused(int status, String message) {
             super(message);
             this.status = status;
+        }
+    }
+
+    /** The query was cancelled (or its thread interrupted) while Kibana was called or a run waited for. */
+    static final class Cancelled extends IllegalStateException {
+        Cancelled(String message) {
+            super(message);
         }
     }
 

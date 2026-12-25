@@ -31,6 +31,12 @@ Works on Elasticsearch 9.5.4 and later (tested on 9.5.4 to 9.6.0), with the Kiba
 > earlier fails its queries until it is re-created without them. `timeout` is at most `3600` now; a larger one
 > already stored counts as `3600`.
 
+> **Upgrading from 0.3.1?** A `kibana_url` must be `https://` now: every query sends Kibana an API key of the person
+> querying, and `http://` would send it in clear text. A data source with an `http://` URL is refused on `PUT`, and
+> one made earlier fails its queries (`[kibana_url] must be https ...`) until its URL is `https://`, or until the
+> cluster allows http with `esql.datasource.workflows.allow_insecure_http: true` (see [Security](#security)). Nothing
+> else changes unless you set the new settings.
+
 ## 1. Install the plugin
 
 Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.3.1-es9.5.4.zip`. Zips for new Elasticsearch releases are added automatically within a day. Or build it:
@@ -73,6 +79,9 @@ able to reach it). Kibana's Data Federation UI can't create this type, so use **
 PUT _query/data_source/workflows
 {"type":"workflow","settings":{"kibana_url":"https://my-deployment.kb.us-east-1.aws.elastic-cloud.com"}}
 ```
+
+The URL must be `https://`, and its host one the cluster allows if you have limited them (see
+[Security](#security)).
 
 There's no key to store. For each query the plugin makes a short-lived API key for the person running it,
 calls Kibana with it, and invalidates it straight after, so the workflow runs with *their* privileges and
@@ -150,9 +159,10 @@ PUT _query/dataset/wf_tor_exits
 | `path` | found automatically | where the rows are, e.g. `ips` or `hits.hits` |
 | `timeout` | `300` | seconds to wait for a run, at most `3600` |
 | `verify_tls`, `ca_cert` | `true` | Kibana TLS: trust a PEM CA, or nothing (`false`) (data source only) |
+| `key_role_descriptors` | the user's own privileges | role descriptors that limit the querying user's key, see [Security](#security) (data source only) |
 
-`kibana_url`, `space`, `verify_tls` and `ca_cert` go on the data source only: they decide where the querying
-user's key is sent, so only someone who may create data sources sets them. A workflow in another space needs a
+`kibana_url`, `space`, `verify_tls`, `ca_cert` and `key_role_descriptors` go on the data source only: they decide
+where the querying user's key is sent and what it may do, so only someone who may create data sources sets them. A workflow in another space needs a
 data source for that space. The other settings can go on the data source or the dataset; the dataset wins.
 
 Rows are found automatically: an ES|QL response gives its rows and types, a list one row per element
@@ -238,6 +248,8 @@ dataset's inputs, and its columns come from that run.
 * **About 3 s per query** plus the workflow's own time (Kibana's task manager cycle). Not for busy dashboards.
 * `WHERE` and `LIMIT` run in ES|QL after the workflow. Filter inside the workflow, or with `inputs`.
 * A failed run fails the query with the workflow's error.
+* Cancelling the query (or closing its connection) stops the wait, asks Kibana to cancel the run, and invalidates
+  the key. A run that outlasts `timeout` is not cancelled in Kibana, but its key is invalidated.
 * A run's output can be up to 100 MB, nested up to 200 levels deep. More fails the query.
 
 ## Security
@@ -248,7 +260,54 @@ dataset's inputs, and its columns come from that run.
   workflow and its inputs), acts as everyone who queries. Treat both as privileged, and query only datasets
   whose workflows you trust.
 * **The data source says where that key is sent.** `kibana_url`, `space` and the TLS settings are the data
-  source's alone, and creating data sources takes a cluster privilege. Leave `verify_tls` on.
+  source's alone, and creating data sources takes a cluster privilege. Leave `verify_tls` on. Redirects are never
+  followed.
+* **The cluster can limit where data sources may point.** Two cluster settings, both dynamic (set them in
+  `elasticsearch.yml` or with `PUT _cluster/settings`, which also works on Elastic Cloud):
+
+  | setting | default | |
+  |---|---|---|
+  | `esql.datasource.workflows.allowed_kibana_hosts` | `[]` (any host) | the hosts a `kibana_url` may name: a host (`kb.example.com`), every host under a suffix (`*.kb.example.com`, which does not include `kb.example.com` itself), either with an optional `:port` |
+  | `esql.datasource.workflows.allow_insecure_http` | `false` | whether a `kibana_url` may be `http://`. The key then travels in clear text: for testing only |
+
+  ```
+  PUT _cluster/settings
+  {"persistent":{"esql.datasource.workflows.allowed_kibana_hosts":["my-deployment.kb.us-east-1.aws.elastic-cloud.com"]}}
+  ```
+
+  A pattern without a port allows any port; with one, the URL's port must be that one (443 for `https://` and 80
+  for `http://` when the URL names none). Both settings are checked when a data source is created and again for
+  every query, before a key is made, so tightening them also stops data sources that already exist.
+* **The key lives as long as the run, and no longer.** It is invalidated when the run ends, however it ends
+  (output, a failed run, `timeout`, a cancelled query), and expires by itself a minute after `timeout` if that
+  ever fails.
+* **The key can do everything you can, unless the data source limits it.** By default the key has all the
+  privileges of whoever runs the query, because the workflow's own steps run with it and the plugin can't know
+  what they need. `key_role_descriptors` on the data source limits it: the key then gets only what both the
+  querying user *and* these role descriptors allow (they are passed as `role_descriptors` to Elasticsearch's
+  [create API key](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key)
+  API). It applies to every dataset of that data source, and a dataset can't change it. For example, a key that
+  can run workflows and read `logs-*`, and nothing else:
+
+  ```
+  PUT _query/data_source/workflows_limited
+  {"type":"workflow","settings":{
+    "kibana_url":"https://my-deployment.kb.us-east-1.aws.elastic-cloud.com",
+    "key_role_descriptors":{"run-workflows":{
+      "applications":[{"application":"kibana-.kibana","resources":["*"],"privileges":[
+        "feature_workflowsManagement.workflow_read",
+        "feature_workflowsManagement.workflow_execute",
+        "feature_workflowsManagement.workflow_execution_read",
+        "feature_workflowsManagement.workflow_execution_cancel"]}],
+      "indices":[{"names":["logs-*"],"privileges":["read"]}]}}}}
+  ```
+
+  Take it as a starting point. The `applications` part is Kibana's Workflows privileges for what the plugin
+  itself does: find the workflow, run it, read the run, cancel it. The rest is for the workflow's steps: here
+  `indices`, for a step that searches `logs-*`. A step that needs more (another index, a connector, another
+  Kibana API) fails inside the run until the descriptors cover it, so try each dataset's query after setting
+  this. The descriptors' shape is checked when the data source is created; whether the privileges they name
+  exist is only known when a query makes a key.
 * **`inputs` are not secret.** They are stored with the dataset and `GET _query/dataset` returns them as they
   are. Don't put passwords or tokens in them; keep those in the workflow's connectors, in Kibana.
 

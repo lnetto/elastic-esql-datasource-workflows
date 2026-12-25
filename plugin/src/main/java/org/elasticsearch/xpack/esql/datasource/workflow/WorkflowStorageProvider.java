@@ -4,6 +4,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.workflow;
 
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -63,6 +64,8 @@ public final class WorkflowStorageProvider implements CompatStorageProvider {
             parsed = WorkflowConfig.parse(path.toString(), config);
             // before anything is run or any key made: the Kibana must be one a data source names
             parsed.requireDataSource(WorkflowNode.dataSources());
+            // and one this cluster allows now, whatever it allowed when the data source was created
+            WorkflowNode.urlPolicy().check(parsed.kibanaUrl());
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw CompatErrors.failed(path, 0, e.getMessage());
         }
@@ -125,6 +128,9 @@ public final class WorkflowStorageProvider implements CompatStorageProvider {
                 WorkflowRuns.Run r;
                 try {
                     r = WorkflowRuns.get(config, knownLength);
+                } catch (KibanaClient.Cancelled e) {
+                    // the query's own cancellation, not a failure of the dataset
+                    throw new TaskCancelledException(e.getMessage());
                 } catch (KibanaClient.Refused e) {
                     // an error type Elasticsearch passes on with its message, so the user sees Kibana's own reason
                     throw CompatErrors.failed(path, e.status, e.getMessage());
