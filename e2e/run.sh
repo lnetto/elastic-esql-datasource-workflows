@@ -35,7 +35,14 @@ kibana_up() {
 }
 
 workflow() {  # workflow <yaml>: creates it; prints its id
-  kb POST /api/workflows/workflow "$(jq -nc --arg y "$1" '{yaml: $y}')" | jq -r '.id // .'
+  # the first create right after Kibana reports available can still fail, so it is retried
+  local r i
+  for i in 1 2 3; do
+    r=$(kb POST /api/workflows/workflow "$(jq -nc --arg y "$1" '{yaml: $y}')" | jq -r '.id // empty' 2>/dev/null)
+    [ -n "$r" ] && break
+    sleep 5
+  done
+  echo "$r"
 }
 workflow_update() {  # workflow_update <id> <yaml>
   kb PUT "/api/workflows/workflow/$1" "$(jq -nc --arg y "$2" '{yaml: $y}')" | jq -r '.valid // .'
