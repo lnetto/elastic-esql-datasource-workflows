@@ -75,4 +75,28 @@ class WorkflowConfigTests {
         // a data source with no usable kibana_url is nobody's connection
         assertThrows(IllegalArgumentException.class, () -> ok.requireDataSource(List.of(Map.of("space", "default"))));
     }
+
+    @Test
+    void kibanaUrlIsABaseUrlAndNothingElse() {
+        assertEquals("https://kb.example.com", WorkflowConfig.kibanaUrl("https://kb.example.com/").toString());
+        assertEquals("http://kibana:5601/kibana", WorkflowConfig.kibanaUrl("http://kibana:5601/kibana/").toString());
+        assertEquals("https://[::1]:5601", WorkflowConfig.kibanaUrl("https://[::1]:5601").toString());
+        for (String url : List.of(
+            "http://10.0.0.5:9200/_search?x=",
+            "https://kb.example.com?",
+            "https://kb.example.com/#",
+            "https://kb.example.com/kibana#frag",
+            "https://user:password@kb.example.com",
+            "https://kb.example.com@attacker.example.com/",
+            "ftp://kb.example.com",
+            "kb.example.com",
+            "https:///nohost",
+            "https://kb.example.com/a b"
+        )) {
+            assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.kibanaUrl(url), url);
+            assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", url)), url);
+            // refused when the data source is created, not only when it is first used
+            assertEquals(1, WorkflowDataSourceValidator.dataSourceErrors(Map.of("kibana_url", url)).size(), url);
+        }
+    }
 }

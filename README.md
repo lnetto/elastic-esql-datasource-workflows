@@ -141,7 +141,7 @@ PUT _query/dataset/wf_tor_exits
 | setting | default | |
 |---|---|---|
 | `resource` | | `workflow://<name or id>`, spaces as `%20` |
-| `kibana_url` | required | Kibana's base URL (data source only) |
+| `kibana_url` | required | Kibana's base URL, with its base path if it has one and nothing after it (data source only) |
 | `space` | `default` | the Kibana space the workflows are in (data source only) |
 | `inputs` | `{}` | the workflow's inputs, fixed per dataset |
 | `step` | last step with output | whose output becomes rows |

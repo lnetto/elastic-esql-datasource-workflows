@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -43,13 +44,22 @@ final class KibanaClient implements AutoCloseable {
     /** Workflow name → id, per Kibana + space. */
     private static final Map<String, String> IDS = new ConcurrentHashMap<>();
 
+    /** What Kibana is called with, and how to give it up when the run is over. */
+    record Key(String authorization, Runnable invalidate) {}
+
     private final WorkflowConfig config;
     private final HttpClient http;
     private final String authorization;
-    private final UserKey userKey;
-    private final String apiBase;
+    private final Key userKey;
 
     KibanaClient(WorkflowConfig config) {
+        this(config, () -> {
+            UserKey key = UserKey.create(config.timeout());
+            return new Key(key.authorization(), key::close);
+        });
+    }
+
+    KibanaClient(WorkflowConfig config, Supplier<Key> key) {
         this.config = config;
         HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(30)).followRedirects(HttpClient.Redirect.NEVER);
         if (config.kibanaUrl().getScheme().equals("https")) {
@@ -57,15 +67,27 @@ final class KibanaClient implements AutoCloseable {
         }
         this.http = b.build();
         // Kibana is always called as the user running the query, with a key made for this call
-        this.userKey = UserKey.create(config.timeout());
+        this.userKey = key.get();
         this.authorization = userKey.authorization();
-        this.apiBase = config.kibanaUrl() + (config.space().equals("default") ? "" : "/s/" + enc(config.space())) + "/api/workflows";
+    }
+
+    /**
+     * The URL of a Workflows API call: Kibana's scheme, host, port and base path, then the space, the API and
+     * {@code path} (its segments already encoded). Nothing else of the base URL is used, so nothing in it can turn
+     * the call into another request.
+     */
+    static URI apiUri(WorkflowConfig config, String path, String query) {
+        URI kibana = config.kibanaUrl();
+        String base = kibana.getRawPath() == null ? "" : kibana.getRawPath().replaceFirst("/+$", "");
+        return URI.create(kibana.getScheme() + "://" + kibana.getHost() + (kibana.getPort() < 0 ? "" : ":" + kibana.getPort()) + base
+            + (config.space().equals("default") ? "" : "/s/" + enc(config.space())) + "/api/workflows" + path
+            + (query == null ? "" : "?" + query));
     }
 
     /** Invalidates the querying user's key. */
     @Override
     public void close() {
-        userKey.close();
+        userKey.invalidate().run();
     }
 
     /** The workflow's id: the resource is tried as an id first, then matched against workflow names. */
@@ -75,13 +97,13 @@ final class KibanaClient implements AutoCloseable {
         if (cached != null) {
             return cached;
         }
-        HttpResponse<String> byId = get("/workflow/" + enc(config.workflow()));
+        HttpResponse<String> byId = get("/workflow/" + enc(config.workflow()), null);
         String id = null;
         if (byId.statusCode() == 200) {
             id = config.workflow();
         } else if (byId.statusCode() == 404) {
             for (int page = 1; page <= 50 && id == null; page++) {
-                Map<String, Object> list = json(get("?size=100&page=" + page), "list workflows");
+                Map<String, Object> list = json(get("", "size=100&page=" + page), "list workflows");
                 List<?> results = list.get("results") instanceof List<?> l ? l : List.of();
                 for (Object o : results) {
                     if (o instanceof Map<?, ?> w && config.workflow().equals(w.get("name"))) {
@@ -106,14 +128,16 @@ final class KibanaClient implements AutoCloseable {
     /** Starts a run; returns the execution id. */
     String run(String workflowId) {
         String body = Json.write(Map.of("inputs", config.inputs()));
-        HttpResponse<String> resp = send(request(apiBase + "/workflow/" + enc(workflowId) + "/run")
+        HttpResponse<String> resp = send(request("/workflow/" + enc(workflowId) + "/run", null)
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build());
         Map<String, Object> m = json(resp, "run workflow");
         Object id = m.get("workflowExecutionId");
         if (id == null) {
-            throw new IllegalStateException("Kibana didn't return an execution id: " + m);
+            // the names of what came back, never the values: they may not be Kibana's to show
+            throw new IllegalStateException("Kibana didn't return an execution id (it returned " + abbreviate(m.keySet().toString())
+                + ")");
         }
         return id.toString();
     }
@@ -123,7 +147,7 @@ final class KibanaClient implements AutoCloseable {
         long deadline = System.nanoTime() + config.timeout().toNanos();
         long sleep = 100;
         while (true) {
-            Map<String, Object> exec = json(get("/executions/" + enc(executionId) + "?includeOutput=true"), "get execution");
+            Map<String, Object> exec = json(get("/executions/" + enc(executionId), "includeOutput=true"), "get execution");
             String status = String.valueOf(exec.get("status"));
             if (RUNNING.contains(status) == false) {
                 if (status.equals("completed") == false) {
@@ -168,12 +192,12 @@ final class KibanaClient implements AutoCloseable {
         return String.valueOf(e);
     }
 
-    private HttpResponse<String> get(String path) {
-        return send(request(apiBase + path).GET().build());
+    private HttpResponse<String> get(String path, String query) {
+        return send(request(path, query).GET().build());
     }
 
-    private HttpRequest.Builder request(String url) {
-        return HttpRequest.newBuilder(URI.create(url))
+    private HttpRequest.Builder request(String path, String query) {
+        return HttpRequest.newBuilder(apiUri(config, path, query))
             .timeout(java.time.Duration.ofSeconds(60))
             .header("Authorization", authorization)
             .header("kbn-xsrf", "esql-datasource-workflow");
@@ -207,10 +231,10 @@ final class KibanaClient implements AutoCloseable {
         if (parsed instanceof Map<?, ?> m) {
             return (Map<String, Object>) m;
         }
-        throw new IllegalStateException("Kibana " + what + ": unexpected response " + abbreviate(resp.body()));
+        throw new IllegalStateException("Kibana " + what + ": unexpected response (not a JSON object)");
     }
 
-    /** Kibana answered an error: its HTTP status, and the message with Kibana's own reason. */
+    /** Kibana answered an error: its HTTP status, and the message with Kibana's own reason when it gave one. */
     static final class Refused extends IllegalStateException {
         final int status;
 
@@ -227,15 +251,18 @@ final class KibanaClient implements AutoCloseable {
             case 404 -> " (Workflows not available at this Kibana URL/space?)";
             default -> "";
         };
-        String msg = resp.body();
+        // Only an error shaped like Kibana's ({"message": "..."} or {"error": "..."}) is passed on. Anything else
+        // may be another service's page, which the querying user has no business reading: the status is enough.
+        String reason = null;
         try {
-            if (Json.parse(msg) instanceof Map<?, ?> m && m.get("message") != null) {
-                msg = String.valueOf(m.get("message"));
+            if (Json.parse(resp.body()) instanceof Map<?, ?> m) {
+                reason = m.get("message") instanceof String s ? s : m.get("error") instanceof String s ? s : null;
             }
         } catch (IllegalArgumentException e) {
             // not JSON
         }
-        return new Refused(resp.statusCode(), "Kibana " + what + " failed: HTTP " + resp.statusCode() + hint + ": " + abbreviate(msg));
+        return new Refused(resp.statusCode(), "Kibana " + what + " failed: HTTP " + resp.statusCode() + hint
+            + (reason == null || reason.isBlank() ? "" : ": " + abbreviate(reason)));
     }
 
     private static String abbreviate(String s) {

@@ -145,10 +145,20 @@ record WorkflowConfig(
         if (url == null) {
             throw new IllegalArgumentException("[kibana_url] is required, e.g. https://my-deployment.kb.us-east-1.aws.elastic-cloud.com");
         }
-        URI kibana = URI.create(url.endsWith("/") ? url.substring(0, url.length() - 1) : url);
+        URI kibana;
+        try {
+            kibana = URI.create(url.replaceFirst("/+$", ""));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("[kibana_url] must be an http(s) URL, got [" + url + "]");
+        }
         if (kibana.getScheme() == null || kibana.getHost() == null || (kibana.getScheme().equals("http") == false
             && kibana.getScheme().equals("https") == false)) {
             throw new IllegalArgumentException("[kibana_url] must be an http(s) URL, got [" + url + "]");
+        }
+        // a base URL only: the API's path is added to it, and anything after a ? or # would swallow that path
+        if (kibana.getRawQuery() != null || kibana.getRawFragment() != null || kibana.getRawUserInfo() != null) {
+            throw new IllegalArgumentException("[kibana_url] must be Kibana's base URL, with no query (?), fragment (#) or user "
+                + "(user@), got [" + url + "]");
         }
         return kibana;
     }

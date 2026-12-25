@@ -1,0 +1,188 @@
+/*
+ * Kibana Workflows connector for ES|QL Data Federation.
+ */
+package org.elasticsearch.xpack.esql.datasource.workflow;
+
+import com.sun.net.httpserver.HttpServer;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** The calls made to Kibana, against a local HTTP server standing in for it. */
+class KibanaClientTests {
+
+    record Reply(int status, String body) {}
+
+    private HttpServer server;
+    /** Every request received, as "METHOD raw-path?raw-query". */
+    private final List<String> requests = new CopyOnWriteArrayList<>();
+    private final AtomicInteger invalidated = new AtomicInteger();
+    /** What the server answers a request ("METHOD raw-path?raw-query") with. */
+    private volatile Function<String, Reply> kibana = request -> new Reply(404, "{\"message\":\"Not Found\"}");
+
+    @BeforeEach
+    void startServer() throws IOException {
+        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            URI uri = exchange.getRequestURI();
+            String request = exchange.getRequestMethod() + " " + uri.getRawPath() + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
+            requests.add(request);
+            exchange.getRequestBody().readAllBytes();
+            Reply reply = kibana.apply(request);
+            byte[] body = reply.body().getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(reply.status(), body.length == 0 ? -1 : body.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        server.start();
+    }
+
+    @AfterEach
+    void stopServer() {
+        server.stop(0);
+    }
+
+    private String url() {
+        return "http://127.0.0.1:" + server.getAddress().getPort();
+    }
+
+    private KibanaClient client(WorkflowConfig config) {
+        return new KibanaClient(config, () -> new KibanaClient.Key("ApiKey test", invalidated::incrementAndGet));
+    }
+
+    private KibanaClient client(String kibanaUrl) {
+        return client(WorkflowConfig.parse("workflow://wf", Map.of("kibana_url", kibanaUrl, "timeout", 5)));
+    }
+
+    /** A Kibana under {@code base} with one workflow, id {@code wf}, whose run {@code e1} has completed. */
+    private static Function<String, Reply> oneWorkflow(String base) {
+        return request -> {
+            if (request.equals("GET " + base + "/api/workflows/workflow/wf")) {
+                return new Reply(200, "{\"id\":\"wf\",\"name\":\"wf\"}");
+            }
+            if (request.equals("POST " + base + "/api/workflows/workflow/wf/run")) {
+                return new Reply(200, "{\"workflowExecutionId\":\"e1\"}");
+            }
+            if (request.equals("GET " + base + "/api/workflows/executions/e1?includeOutput=true")) {
+                return new Reply(200, "{\"status\":\"completed\",\"stepExecutions\":[{\"stepId\":\"out\",\"output\":[1,2]}]}");
+            }
+            return new Reply(404, "{\"message\":\"Not Found\"}");
+        };
+    }
+
+    @Test
+    void runsAWorkflowUnderABasePathWithOrWithoutATrailingSlash() {
+        kibana = oneWorkflow("/kibana");
+        for (String base : List.of("/kibana", "/kibana/")) {
+            requests.clear();
+            try (KibanaClient client = client(url() + base)) {
+                Map<String, Object> run = client.await(client.run(client.workflowId()));
+                assertEquals(List.of(1L, 2L), WorkflowOutput.stepOutput(run, null));
+            }
+            assertEquals("POST /kibana/api/workflows/workflow/wf/run", requests.get(requests.size() - 2));
+            assertEquals("GET /kibana/api/workflows/executions/e1?includeOutput=true", requests.get(requests.size() - 1));
+        }
+        assertEquals(2, invalidated.get());
+    }
+
+    @Test
+    void theSpaceAndTheWorkflowAreEncodedIntoThePath() {
+        WorkflowConfig config = WorkflowConfig.parse("workflow://a%2Fb%3Fc%23d", Map.of("kibana_url", url(), "space", "my space/..",
+            "timeout", 5));
+        kibana = request -> request.contains("?") ? new Reply(200, "{\"results\":[]}") : new Reply(404, "{\"message\":\"Not Found\"}");
+        try (KibanaClient client = client(config)) {
+            assertThrows(IllegalArgumentException.class, client::workflowId);
+        }
+        assertEquals("GET /s/my%20space%2F../api/workflows/workflow/a%2Fb%3Fc%23d", requests.get(0));
+        assertEquals("GET /s/my%20space%2F../api/workflows?size=100&page=1", requests.get(1));
+    }
+
+    @Test
+    void aQueryInTheBaseUrlNeverBecomesTheRequest() {
+        // parse refuses such a URL; even if one got here, only its scheme, host, port and path are used
+        WorkflowConfig config = new WorkflowConfig("workflow://wf", "wf", URI.create(url() + "/_search?x="), "default", Map.of(), null,
+            null, true, null, Duration.ofSeconds(5));
+        try (KibanaClient client = client(config)) {
+            assertThrows(RuntimeException.class, client::workflowId);
+        }
+        assertEquals("GET /_search/api/workflows/workflow/wf", requests.get(0));
+    }
+
+    private String failure(Runnable call) {
+        return assertThrows(IllegalStateException.class, call::run).getMessage();
+    }
+
+    @Test
+    void kibanasOwnErrorMessageReachesTheUser() {
+        kibana = request -> new Reply(403, "{\"statusCode\":403,\"error\":\"Forbidden\",\"message\":\"API [POST /api/workflows] is "
+            + "unauthorized for user, this action is granted by the Kibana privileges [workflowsManagement:execute]\"}");
+        try (KibanaClient client = client(url())) {
+            KibanaClient.Refused refused = assertThrows(KibanaClient.Refused.class, client::workflowId);
+            assertEquals(403, refused.status);
+            assertTrue(refused.getMessage().contains("HTTP 403"), refused.getMessage());
+            assertTrue(refused.getMessage().contains("unauthorized for user, this action is granted by the Kibana privileges "
+                + "[workflowsManagement:execute]"), refused.getMessage());
+        }
+        kibana = request -> new Reply(502, "{\"error\":\"Bad Gateway\"}");
+        try (KibanaClient client = client(url())) {
+            assertTrue(failure(client::workflowId).contains("HTTP 502: Bad Gateway"));
+        }
+    }
+
+    @Test
+    void anErrorBodyThatIsNotKibanasIsNotEchoed() {
+        for (String body : List.of(
+            "<html>internal admin page: SECRET</html>",
+            "{\"error\":{\"root_cause\":[{\"reason\":\"SECRET\"}]},\"status\":400}",
+            "{\"message\":{\"nested\":\"SECRET\"}}",
+            "[\"SECRET\"]",
+            "\"SECRET\""
+        )) {
+            kibana = request -> new Reply(500, body);
+            try (KibanaClient client = client(url())) {
+                String message = failure(client::workflowId);
+                assertTrue(message.contains("HTTP 500"), message);
+                assertFalse(message.contains("SECRET"), message);
+            }
+        }
+    }
+
+    @Test
+    void anUnexpectedOkBodyIsNotEchoed() {
+        // 200, but not a JSON object
+        kibana = request -> request.startsWith("GET /api/workflows/workflow/") ? new Reply(404, "") : new Reply(200, "[\"SECRET\"]");
+        try (KibanaClient client = client(url())) {
+            String message = failure(client::workflowId);
+            assertTrue(message.contains("unexpected response"), message);
+            assertFalse(message.contains("SECRET"), message);
+        }
+        // 200 and an object, but no execution id: its field names say what came back, its values stay out
+        kibana = request -> new Reply(200, "{\"hits\":{\"hits\":[{\"_source\":\"SECRET\"}]},\"took\":1}");
+        try (KibanaClient client = client(url())) {
+            String message = failure(() -> client.run("wf"));
+            assertTrue(message.contains("Kibana didn't return an execution id"), message);
+            assertTrue(message.contains("hits") && message.contains("took"), message);
+            assertFalse(message.contains("SECRET"), message);
+        }
+    }
+}
