@@ -51,6 +51,9 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         }
         try {
             WorkflowConfig.checkTimeout(datasourceSettings);
+            if (datasourceSettings.get("kibana_url") != null) {
+                WorkflowConfig.kibanaUrl(datasourceSettings.get("kibana_url").toString());
+            }
         } catch (IllegalArgumentException e) {
             errors.add(e.getMessage());
         }
