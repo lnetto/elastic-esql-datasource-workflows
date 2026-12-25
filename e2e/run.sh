@@ -309,6 +309,10 @@ test_version() {
   check "run longer than [timeout]: clear error" "~still [a-z_]+ after 3s \\(raise \\[timeout\\]\\)" "$(err <<<"$r")"
   check "dataset with an unknown setting refused" "~unknown dataset setting \[colour\]" \
     "$(es PUT /_query/dataset/wf_bad '{"data_source":"workflows","resource":"workflow://e2e-nested","settings":{"colour":"red"}}' | jq -r '.error.reason // .error // .')"
+  # where Kibana is belongs to the data source: a dataset could send the querying user's key anywhere
+  check "dataset setting kibana_url refused" "~\[kibana_url\] can only be set on the data source" \
+    "$(es PUT /_query/dataset/wf_redirect '{"data_source":"workflows","resource":"workflow://e2e-nested","settings":{"kibana_url":"http://127.0.0.1:1"}}' | jq -r '.error.reason // .error // .')"
+  check "dataset setting kibana_url: no dataset made" "404" "$(es GET /_query/dataset/wf_redirect '' -o /dev/null -w '%{http_code}')"
 
   # runs as the querying user (README "2. Create the data source")
   local es_part='{"cluster":["manage_own_api_key"],"indices":[{"names":["wf_*"],"privileges":["read"]}]}'

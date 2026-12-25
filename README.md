@@ -26,6 +26,11 @@ Works on Elasticsearch 9.5.4 and later (tested on 9.5.4 to 9.6.0), with the Kiba
 > `"format": "workflow"`, which the plugin adds when the dataset is created. A dataset created by 0.2.x fails until
 > it is re-created. The data source needs nothing.
 
+> **Upgrading from 0.3.0?** A dataset can no longer set `kibana_url`, `space`, `verify_tls` or `ca_cert`: they go
+> on the data source (one data source per Kibana and space). Such a dataset is refused on `PUT`, and one made
+> earlier fails its queries until it is re-created without them. `timeout` is at most `3600` now; a larger one
+> already stored counts as `3600`.
+
 ## 1. Install the plugin
 
 Download the zip for your exact Elasticsearch version from [Releases](../../releases/latest), such as `esql-datasource-workflow-0.3.0-es9.5.4.zip`. Zips for new Elasticsearch releases are added automatically within a day. Or build it:
@@ -136,15 +141,17 @@ PUT _query/dataset/wf_tor_exits
 | setting | default | |
 |---|---|---|
 | `resource` | | `workflow://<name or id>`, spaces as `%20` |
-| `kibana_url` | required | Kibana's base URL |
-| `space` | `default` | the Kibana space the workflow is in |
+| `kibana_url` | required | Kibana's base URL (data source only) |
+| `space` | `default` | the Kibana space the workflows are in (data source only) |
 | `inputs` | `{}` | the workflow's inputs, fixed per dataset |
 | `step` | last step with output | whose output becomes rows |
 | `path` | found automatically | where the rows are, e.g. `ips` or `hits.hits` |
-| `timeout` | `300` | seconds to wait for a run |
-| `verify_tls`, `ca_cert` | `true` | Kibana TLS: trust a PEM CA, or nothing (`false`) |
+| `timeout` | `300` | seconds to wait for a run, at most `3600` |
+| `verify_tls`, `ca_cert` | `true` | Kibana TLS: trust a PEM CA, or nothing (`false`) (data source only) |
 
-Any setting can go on the data source or the dataset; the dataset wins.
+`kibana_url`, `space`, `verify_tls` and `ca_cert` go on the data source only: they decide where the querying
+user's key is sent, so only someone who may create data sources sets them. A workflow in another space needs a
+data source for that space. The other settings can go on the data source or the dataset; the dataset wins.
 
 Rows are found automatically: an ES|QL response gives its rows and types, a list one row per element
 (scalars in a `value` column), a search one per hit, an object holding one list of objects that list;

@@ -16,7 +16,7 @@ import java.util.Set;
  *
  * <pre>
  *   resource    workflow://my-workflow          the workflow's name or id
- *   kibana_url  https://my-deployment.kb.us-east-1.aws.elastic-cloud.com
+ *   kibana_url  https://my-deployment.kb.us-east-1.aws.elastic-cloud.com   (the data source's, never a dataset's)
  *   inputs      {"index": "logs-*"}             the workflow's inputs (fixed per dataset)
  *   step        list_alerts                     whose output becomes rows (default: the last step with output)
  *   path        hits.hits                       where in that output the rows are (default: found automatically)
@@ -44,6 +44,17 @@ record WorkflowConfig(
         "kibana_url", "space", "inputs", "step", "path", "verify_tls", "ca_cert", "timeout"
     )));
 
+    /**
+     * Where Kibana is and how far to trust it. Each query sends Kibana a key with the querying user's privileges, so
+     * these are for whoever may create data sources (a cluster privilege) to say, never for a dataset.
+     */
+    static final Set<String> DATASOURCE_ONLY_KEYS = Set.of("kibana_url", "space", "verify_tls", "ca_cert");
+    static final Set<String> DATASET_KEYS = CONFIG_KEYS.stream().filter(k -> DATASOURCE_ONLY_KEYS.contains(k) == false)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+    /** The longest a run is waited for, and so (plus a minute) the longest the querying user's key can live. */
+    static final long MAX_TIMEOUT_SECONDS = 3600;
+
     /** Where the rows are in the output: the format reader's setting. Every other setting shapes the run. */
     static final Set<String> READER_KEYS = Set.of("path");
     static final Set<String> RUN_KEYS = CONFIG_KEYS.stream().filter(k -> READER_KEYS.contains(k) == false)
@@ -60,19 +71,27 @@ record WorkflowConfig(
      */
     static final Set<String> FRAMEWORK_KEYS = Set.of("schema_resolution");
 
-    /** The _datasource envelope flattened underneath dataset-level keys (which win); _-keys and framework keys dropped. */
+    /**
+     * The _datasource envelope flattened underneath dataset-level keys (which win, except for
+     * {@link #DATASOURCE_ONLY_KEYS}: under an envelope those are the data source's alone); _-keys and framework keys
+     * dropped. A map with no envelope is taken as already flattened: that is how Elasticsearch hands a dataset's
+     * settings to the storage provider, which is why {@link #requireDataSource} exists.
+     */
     static Map<String, Object> effective(Map<String, Object> config) {
         if (config == null || config.isEmpty()) {
             return Map.of();
         }
         Map<String, Object> out = new HashMap<>();
+        boolean envelope = false;
         if (config.get(DATASOURCE_ENVELOPE_KEY) instanceof Map<?, ?> ds) {
+            envelope = true;
             for (Map.Entry<?, ?> e : ds.entrySet()) {
                 out.put(String.valueOf(e.getKey()), e.getValue());
             }
         }
         for (Map.Entry<String, Object> e : config.entrySet()) {
-            if (e.getKey().startsWith("_") == false && FRAMEWORK_KEYS.contains(e.getKey()) == false) {
+            if (e.getKey().startsWith("_") == false && FRAMEWORK_KEYS.contains(e.getKey()) == false
+                && (envelope && DATASOURCE_ONLY_KEYS.contains(e.getKey())) == false) {
                 out.put(e.getKey(), e.getValue());
             }
         }
@@ -92,15 +111,7 @@ record WorkflowConfig(
         if (workflow.endsWith("/")) {
             workflow = workflow.substring(0, workflow.length() - 1);
         }
-        String url = str(config, "kibana_url", null);
-        if (url == null) {
-            throw new IllegalArgumentException("[kibana_url] is required, e.g. https://my-deployment.kb.us-east-1.aws.elastic-cloud.com");
-        }
-        URI kibana = URI.create(url.endsWith("/") ? url.substring(0, url.length() - 1) : url);
-        if (kibana.getScheme() == null || kibana.getHost() == null || (kibana.getScheme().equals("http") == false
-            && kibana.getScheme().equals("https") == false)) {
-            throw new IllegalArgumentException("[kibana_url] must be an http(s) URL, got [" + url + "]");
-        }
+        URI kibana = kibanaUrl(str(config, "kibana_url", null));
         Map<String, Object> inputs = new HashMap<>();
         Object in = config.get("inputs");
         if (in instanceof Map<?, ?> m) {
@@ -125,8 +136,55 @@ record WorkflowConfig(
             str(config, "path", null),
             bool(config, "verify_tls", true),
             str(config, "ca_cert", null),
-            Duration.ofSeconds(Math.max(1, timeout))
+            // capped here too: a dataset or data source stored before the limit existed may hold more
+            Duration.ofSeconds(Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, timeout)))
         );
+    }
+
+    static URI kibanaUrl(String url) {
+        if (url == null) {
+            throw new IllegalArgumentException("[kibana_url] is required, e.g. https://my-deployment.kb.us-east-1.aws.elastic-cloud.com");
+        }
+        URI kibana = URI.create(url.endsWith("/") ? url.substring(0, url.length() - 1) : url);
+        if (kibana.getScheme() == null || kibana.getHost() == null || (kibana.getScheme().equals("http") == false
+            && kibana.getScheme().equals("https") == false)) {
+            throw new IllegalArgumentException("[kibana_url] must be an http(s) URL, got [" + url + "]");
+        }
+        return kibana;
+    }
+
+    /** Checked when a data source or a dataset is created: [timeout] is a number of seconds, at most the limit. */
+    static void checkTimeout(Map<String, Object> settings) {
+        long timeout = lng(settings, "timeout", 300);
+        if (timeout > MAX_TIMEOUT_SECONDS) {
+            throw new IllegalArgumentException("[timeout] must be at most " + MAX_TIMEOUT_SECONDS + " (seconds), got [" + timeout + "]");
+        }
+    }
+
+    /**
+     * Fails unless some {@code workflow} data source has exactly this Kibana, space and TLS settings.
+     *
+     * <p>Elasticsearch flattens a dataset's settings over its data source's before the storage provider sees them, so
+     * at query time a {@code kibana_url} can't be told apart from one a dataset set. The validator refuses those on
+     * datasets; this covers the ones stored before it did, by taking the data sources themselves (which only a cluster
+     * administrator creates) as the list of Kibanas a user's key may be sent to.
+     */
+    void requireDataSource(java.util.Collection<Map<String, Object>> dataSources) {
+        for (Map<String, Object> ds : dataSources) {
+            try {
+                if (kibanaUrl.equals(kibanaUrl(str(ds, "kibana_url", null)))
+                    && space.equals(str(ds, "space", "default"))
+                    && verifyTls == bool(ds, "verify_tls", true)
+                    && Objects.equals(caCert, str(ds, "ca_cert", null))) {
+                    return;
+                }
+            } catch (IllegalArgumentException e) {
+                // a data source with no usable kibana_url is nobody's connection
+            }
+        }
+        throw new IllegalArgumentException("dataset [" + location + "] doesn't use the Kibana, space and TLS settings of a workflow "
+            + "data source: " + DATASOURCE_ONLY_KEYS.stream().sorted().toList() + " can only be set on the data source. Re-create the "
+            + "dataset without them");
     }
 
     /** What makes one run different from another (never credentials): the Kibana, the workflow, its inputs, the step. */
