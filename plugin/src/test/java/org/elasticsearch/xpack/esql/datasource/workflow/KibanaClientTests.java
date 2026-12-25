@@ -230,4 +230,97 @@ class KibanaClientTests {
         // kept reachable to here: an unreachable client's threads end by themselves, but only some time after a GC
         java.lang.ref.Reference.reachabilityFence(client);
     }
+
+    /** A listing page: {@code filler} workflows with other names, then one per id in {@code ids}, all named {@code wf}. */
+    private static Reply listing(int filler, String... ids) {
+        StringBuilder b = new StringBuilder("{\"results\":[");
+        for (int i = 0; i < filler; i++) {
+            b.append("{\"id\":\"other-").append(i).append("\",\"name\":\"other\"},");
+        }
+        for (String id : ids) {
+            b.append("{\"id\":\"").append(id).append("\",\"name\":\"wf\"},");
+        }
+        if (b.charAt(b.length() - 1) == ',') {
+            b.setLength(b.length() - 1);
+        }
+        return new Reply(200, b.append("]}").toString());
+    }
+
+    /** A Kibana where {@code wf} is a name, not an id, and the listing's pages are {@code pages}. */
+    private static Function<String, Reply> named(Reply... pages) {
+        return request -> {
+            for (int i = 0; i < pages.length; i++) {
+                if (request.equals("GET /api/workflows?size=100&page=" + (i + 1))) {
+                    return pages[i];
+                }
+            }
+            return request.startsWith("GET /api/workflows?") ? listing(0) : new Reply(404, "{\"message\":\"Not Found\"}");
+        };
+    }
+
+    @Test
+    void aNameIsResolvedToItsId() {
+        kibana = named(listing(100), listing(3, "id-1"));
+        try (KibanaClient client = client(url())) {
+            assertEquals("id-1", client.workflowId());
+        }
+    }
+
+    @Test
+    void aNameSeveralWorkflowsHaveIsAnErrorNotTheLastOne() {
+        kibana = named(listing(2, "id-1", "id-2"));
+        try (KibanaClient client = client(url())) {
+            String message = assertThrows(IllegalArgumentException.class, client::workflowId).getMessage();
+            assertTrue(message.contains("2 workflows are named [wf]"), message);
+            assertTrue(message.contains("workflow://<id>"), message);
+        }
+        // the second one may be on a later page than the first
+        kibana = request -> named(listing(99, "id-1"), listing(100), listing(1, "id-2")).apply(request.replace("/pages", ""));
+        try (KibanaClient client = client(url() + "/pages")) {
+            String message = assertThrows(IllegalArgumentException.class, client::workflowId).getMessage();
+            assertTrue(message.contains("2 workflows are named [wf]"), message);
+        }
+    }
+
+    @Test
+    void aNamesIdIsRememberedOnlyBriefly() {
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+        KibanaClient.clock = now::get;
+        try {
+            kibana = named(listing(0, "id-1"));
+            try (KibanaClient client = client(url())) {
+                assertEquals("id-1", client.workflowId());
+            }
+            // someone makes a second workflow with the name: within the minute the remembered id still answers...
+            kibana = named(listing(0, "id-1", "id-2"));
+            requests.clear();
+            now.addAndGet(KibanaClient.ID_MILLIS);
+            try (KibanaClient client = client(url())) {
+                assertEquals("id-1", client.workflowId());
+            }
+            assertEquals(List.of(), requests);
+            // ...and after it the name is looked up again, and is ambiguous
+            now.addAndGet(1);
+            try (KibanaClient client = client(url())) {
+                assertThrows(IllegalArgumentException.class, client::workflowId);
+            }
+        } finally {
+            KibanaClient.clock = System::currentTimeMillis;
+        }
+    }
+
+    @Test
+    void aRememberedIdKibanaNoLongerHasIsForgotten() {
+        kibana = named(listing(0, "id-1"));
+        try (KibanaClient client = client(url())) {
+            assertEquals("id-1", client.workflowId());
+            // the workflow is deleted and made again under the same name: the run of the remembered id is a 404...
+            kibana = named(listing(0, "id-2"));
+            assertEquals(404, assertThrows(KibanaClient.Refused.class, () -> client.run(client.workflowId())).status);
+        }
+        // ...and the next query looks the name up again
+        try (KibanaClient client = client(url())) {
+            assertEquals("id-2", client.workflowId());
+        }
+    }
 }

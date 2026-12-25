@@ -126,7 +126,9 @@ steps:
 
 ## 4. Create the datasets
 
-One dataset per workflow (and per set of inputs). Name the workflow, or give its id:
+One dataset per workflow (and per set of inputs). Name the workflow, or give its id (`workflow://<id>`, the
+id in the workflow's URL in Kibana). Prefer the id for anything that matters: Kibana lets two workflows have
+the same name, and a dataset whose name matches more than one fails rather than pick one.
 
 ```
 PUT _query/dataset/wf_es_eol
