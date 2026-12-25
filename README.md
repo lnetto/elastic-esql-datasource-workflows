@@ -238,6 +238,19 @@ dataset's inputs, and its columns come from that run.
 * **About 3 s per query** plus the workflow's own time (Kibana's task manager cycle). Not for busy dashboards.
 * `WHERE` and `LIMIT` run in ES|QL after the workflow. Filter inside the workflow, or with `inputs`.
 * A failed run fails the query with the workflow's error.
+* A run's output can be up to 100 MB, nested up to 200 levels deep. More fails the query.
+
+## Security
+
+* **A query runs the workflow author's steps with your privileges.** For the length of the run, Kibana holds a
+  key that can do whatever the person running `FROM <dataset>` can, and the workflow's steps are what use it.
+  So whoever can edit a workflow that a dataset names, and whoever can create datasets (they choose the
+  workflow and its inputs), acts as everyone who queries. Treat both as privileged, and query only datasets
+  whose workflows you trust.
+* **The data source says where that key is sent.** `kibana_url`, `space` and the TLS settings are the data
+  source's alone, and creating data sources takes a cluster privilege. Leave `verify_tls` on.
+* **`inputs` are not secret.** They are stored with the dataset and `GET _query/dataset` returns them as they
+  are. Don't put passwords or tokens in them; keep those in the workflow's connectors, in Kibana.
 
 ## Repository
 

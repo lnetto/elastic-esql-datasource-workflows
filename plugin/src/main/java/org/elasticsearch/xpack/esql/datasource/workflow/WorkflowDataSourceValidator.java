@@ -36,7 +36,8 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         }
         throwIfAny(dataSourceErrors(datasourceSettings));
         Map<String, DataSourceSetting> out = new HashMap<>();
-        // Not marked secret: on 9.5.4 secret settings reach connectors still encrypted (see README).
+        // Not marked secret: none of them is a credential (the key is made per query, for the querying user), and
+        // GET _query/data_source shows them as they are.
         datasourceSettings.forEach((k, v) -> out.put(k, new DataSourceSetting(v, false)));
         return out;
     }
