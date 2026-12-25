@@ -183,19 +183,22 @@ final class WorkflowOutput {
     private static Map<String, Object> row(Object o) {
         Map<String, Object> out = new LinkedHashMap<>();
         if (o instanceof Map<?, ?> m) {
-            flatten("", m, out);
+            flatten("", m, out, 0);
         } else if (o != null) {
             out.put("value", o);
         }
         return out;
     }
 
-    private static void flatten(String prefix, Map<?, ?> m, Map<String, Object> out) {
+    private static void flatten(String prefix, Map<?, ?> m, Map<String, Object> out, int depth) {
+        if (depth == Json.MAX_DEPTH) {
+            throw new IllegalArgumentException("the workflow's output is nested deeper than " + Json.MAX_DEPTH + " levels");
+        }
         for (Map.Entry<?, ?> e : m.entrySet()) {
             String key = prefix + e.getKey();
             Object v = e.getValue();
             if (v instanceof Map<?, ?> nested) {
-                flatten(key + ".", nested, out);
+                flatten(key + ".", nested, out, depth + 1);
             } else if (v instanceof List<?> l) {
                 boolean scalars = true;
                 for (Object x : l) {

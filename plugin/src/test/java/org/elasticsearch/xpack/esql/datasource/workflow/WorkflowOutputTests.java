@@ -99,4 +99,24 @@ class WorkflowOutputTests {
         assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.parse("workflow://x", Map.of("space", "s")));
         assertThrows(IllegalArgumentException.class, () -> WorkflowConfig.parse("workflow://", Map.of("kibana_url", "https://kb")));
     }
+
+    @Test
+    void outputNestedPastTheLimitIsAnErrorNotAStackOverflow() {
+        for (int depth : new int[] { 200, 201, 100_000 }) {
+            Map<String, Object> nested = new java.util.HashMap<>(Map.of("leaf", 1L));
+            for (int i = 1; i < depth; i++) {
+                Map<String, Object> outer = new java.util.HashMap<>();
+                outer.put("a", nested);
+                nested = outer;
+            }
+            Map<String, Object> output = nested;
+            if (depth <= 200) {
+                WorkflowOutput.Table table = WorkflowOutput.toTable(output, null);
+                assertEquals("a.".repeat(depth - 1) + "leaf", table.columns().get(0).name());
+            } else {
+                String message = assertThrows(IllegalArgumentException.class, () -> WorkflowOutput.toTable(output, null)).getMessage();
+                assertTrue(message.contains("nested deeper than 200"), message);
+            }
+        }
+    }
 }

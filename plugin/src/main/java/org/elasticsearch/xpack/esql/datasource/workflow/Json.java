@@ -12,11 +12,16 @@ import java.util.Map;
 /**
  * Minimal JSON reader/writer for Kibana's responses (no dependency on Elasticsearch's parser
  * implementation, which unit tests can't load). A repeated key collects its values into a list.
+ * Reading and writing recurse, so objects and lists nest at most {@link #MAX_DEPTH} deep: deeper is an error,
+ * where it would otherwise be a stack overflow.
  */
 final class Json {
 
+    static final int MAX_DEPTH = 200;
+
     private final String s;
     private int i;
+    private int depth;
 
     private Json(String s) {
         this.s = s;
@@ -39,8 +44,15 @@ final class Json {
         }
         char c = s.charAt(i);
         return switch (c) {
-            case '{' -> object();
-            case '[' -> array();
+            case '{', '[' -> {
+                if (depth == MAX_DEPTH) {
+                    throw error("nested deeper than " + MAX_DEPTH + " levels");
+                }
+                depth++;
+                Object v = c == '{' ? object() : array();
+                depth--;
+                yield v;
+            }
             case '"' -> string();
             case 't' -> literal("true", Boolean.TRUE);
             case 'f' -> literal("false", Boolean.FALSE);
@@ -246,11 +258,14 @@ final class Json {
 
     static String write(Object v) {
         StringBuilder b = new StringBuilder();
-        write(b, v);
+        write(b, v, 0);
         return b.toString();
     }
 
-    private static void write(StringBuilder b, Object v) {
+    private static void write(StringBuilder b, Object v, int depth) {
+        if ((v instanceof Map<?, ?> || v instanceof List<?>) && depth == MAX_DEPTH) {
+            throw new IllegalArgumentException("can't write JSON nested deeper than " + MAX_DEPTH + " levels");
+        }
         if (v == null) {
             b.append("null");
         } else if (v instanceof String str) {
@@ -281,9 +296,9 @@ final class Json {
                     b.append(',');
                 }
                 first = false;
-                write(b, String.valueOf(e.getKey()));
+                write(b, String.valueOf(e.getKey()), depth);
                 b.append(':');
-                write(b, e.getValue());
+                write(b, e.getValue(), depth + 1);
             }
             b.append('}');
         } else if (v instanceof List<?> l) {
@@ -292,7 +307,7 @@ final class Json {
                 if (k > 0) {
                     b.append(',');
                 }
-                write(b, l.get(k));
+                write(b, l.get(k), depth + 1);
             }
             b.append(']');
         } else {
