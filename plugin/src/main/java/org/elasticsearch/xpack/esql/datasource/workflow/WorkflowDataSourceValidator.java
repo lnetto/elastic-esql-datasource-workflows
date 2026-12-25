@@ -16,7 +16,8 @@ import java.util.Map;
  * CRUD-time validator for the {@code workflow} data source type. Registering it is what makes
  * {@code PUT /_query/data_source} accept {@code "type": "workflow"}. Connection settings
  * (kibana_url, space, TLS) go on the data source only: a dataset that could set them could send the key of whoever
- * queries it anywhere. The workflow settings go on each dataset, or on the data source as defaults.
+ * queries it anywhere. So does key_role_descriptors, which says what that key may do. A kibana_url must also pass the
+ * cluster's {@link KibanaUrlPolicy}. The workflow settings go on each dataset, or on the data source as defaults.
  * Every dataset is stored with {@code "format": "workflow"}, which is how the file source picks
  * {@link WorkflowFormatReader}: a {@code workflow://} resource has no file extension to go by.
  */
@@ -53,8 +54,10 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
         try {
             WorkflowConfig.checkTimeout(datasourceSettings);
             if (datasourceSettings.get("kibana_url") != null) {
-                WorkflowConfig.kibanaUrl(datasourceSettings.get("kibana_url").toString());
+                // https, and a host this cluster allows: checked again for every query, the settings can change
+                WorkflowNode.urlPolicy().check(WorkflowConfig.kibanaUrl(datasourceSettings.get("kibana_url").toString()));
             }
+            WorkflowConfig.roleDescriptors(datasourceSettings.get(WorkflowConfig.KEY_ROLE_DESCRIPTORS));
         } catch (IllegalArgumentException e) {
             errors.add(e.getMessage());
         }
@@ -95,8 +98,8 @@ final class WorkflowDataSourceValidator implements DataSourceValidator {
                     continue;
                 }
                 if (WorkflowConfig.DATASOURCE_ONLY_KEYS.contains(e.getKey())) {
-                    errors.add("[" + e.getKey() + "] can only be set on the data source, not on a dataset: it says where Kibana is "
-                        + "and how far to trust it");
+                    errors.add("[" + e.getKey() + "] can only be set on the data source, not on a dataset: it says where Kibana is, "
+                        + "how far to trust it and what the querying user's key may do");
                     continue;
                 }
                 if (WorkflowConfig.DATASET_KEYS.contains(e.getKey()) == false) {

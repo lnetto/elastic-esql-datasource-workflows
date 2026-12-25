@@ -30,6 +30,9 @@ final class WorkflowNode {
     private static volatile RestController restController;
     private static volatile NamedXContentRegistry xContentRegistry = NamedXContentRegistry.EMPTY;
     private static volatile ClusterService clusterService;
+    /** The two halves of {@link KibanaUrlPolicy}, each kept up to date with its cluster setting. */
+    private static volatile List<String> allowedKibanaHosts = List.of();
+    private static volatile boolean allowInsecureHttp = false;
 
     private WorkflowNode() {}
 
@@ -37,6 +40,19 @@ final class WorkflowNode {
         threadContext = tc;
         xContentRegistry = registry;
         clusterService = cs;
+    }
+
+    /** Which Kibana URLs this cluster allows, as its settings stand now. */
+    static KibanaUrlPolicy urlPolicy() {
+        return KibanaUrlPolicy.of(allowedKibanaHosts, allowInsecureHttp);
+    }
+
+    static void allowedKibanaHosts(List<String> patterns) {
+        allowedKibanaHosts = List.copyOf(patterns);
+    }
+
+    static void allowInsecureHttp(boolean allow) {
+        allowInsecureHttp = allow;
     }
 
     /** Request bodies (e.g. a _search query) parse with the node's registry of query/aggregation types. */
