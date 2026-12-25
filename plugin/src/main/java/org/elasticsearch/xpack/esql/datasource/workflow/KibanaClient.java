@@ -18,10 +18,12 @@ import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import javax.net.ssl.SSLContext;
@@ -48,8 +50,18 @@ final class KibanaClient implements AutoCloseable {
      */
     static int maxResponseBytes = 100 * 1024 * 1024;
 
-    /** Workflow name → id, per Kibana + space. */
-    private static final Map<String, String> IDS = new ConcurrentHashMap<>();
+    /**
+     * How long a workflow's id is remembered. Names aren't unique in Kibana and workflows come and go, so not for
+     * long: a second workflow given a name already in use is noticed within this.
+     */
+    static final long ID_MILLIS = 60_000;
+
+    record RememberedId(String id, long at) {}
+
+    /** Workflow name → id, per Kibana + space, for {@link #ID_MILLIS}. */
+    private static final Map<String, RememberedId> IDS = new ConcurrentHashMap<>();
+
+    static LongSupplier clock = System::currentTimeMillis;
 
     /** What Kibana is called with, and how to give it up when the run is over. */
     record Key(String authorization, Runnable invalidate) {}
@@ -102,38 +114,54 @@ final class KibanaClient implements AutoCloseable {
         }
     }
 
-    /** The workflow's id: the resource is tried as an id first, then matched against workflow names. */
+    private String idKey() {
+        return config.kibanaUrl() + "|" + config.space() + "|" + config.workflow();
+    }
+
+    /**
+     * The workflow's id: the resource is tried as an id first, then matched against workflow names. A name that
+     * several workflows have is an error: which of them runs must not depend on who made one last.
+     */
     String workflowId() {
-        String key = config.kibanaUrl() + "|" + config.space() + "|" + config.workflow();
-        String cached = IDS.get(key);
-        if (cached != null) {
-            return cached;
+        String key = idKey();
+        long now = clock.getAsLong();
+        IDS.values().removeIf(r -> now - r.at() > ID_MILLIS);
+        RememberedId remembered = IDS.get(key);
+        if (remembered != null) {
+            return remembered.id();
         }
         Response byId = get("/workflow/" + enc(config.workflow()), null);
         String id = null;
         if (byId.statusCode() == 200) {
             id = config.workflow();
         } else if (byId.statusCode() == 404) {
-            for (int page = 1; page <= 50 && id == null; page++) {
+            Set<String> named = new LinkedHashSet<>();    // a set: a workflow may show on two pages if the listing moves
+            for (int page = 1; page <= 50; page++) {
                 Map<String, Object> list = json(get("", "size=100&page=" + page), "list workflows");
                 List<?> results = list.get("results") instanceof List<?> l ? l : List.of();
                 for (Object o : results) {
                     if (o instanceof Map<?, ?> w && config.workflow().equals(w.get("name"))) {
-                        id = String.valueOf(w.get("id"));
+                        named.add(String.valueOf(w.get("id")));
                     }
                 }
                 if (results.size() < 100) {
                     break;
                 }
             }
-            if (id == null) {
+            if (named.isEmpty()) {
                 throw new IllegalArgumentException("no workflow named or with id [" + config.workflow() + "] in Kibana space ["
                     + config.space() + "]");
             }
+            if (named.size() > 1) {
+                throw new IllegalArgumentException(named.size() + " workflows are named [" + config.workflow() + "] in Kibana space ["
+                    + config.space() + "] (ids " + abbreviate(String.join(", ", named)) + "); give the dataset the id of the one to "
+                    + "run: workflow://<id>");
+            }
+            id = named.iterator().next();
         } else {
             throw error("get workflow", byId);
         }
-        IDS.put(key, id);
+        IDS.put(key, new RememberedId(id, now));
         return id;
     }
 
@@ -144,6 +172,10 @@ final class KibanaClient implements AutoCloseable {
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
             .build());
+        if (resp.statusCode() == 404) {
+            // a remembered id of a workflow that has since been deleted: look the name up again next time
+            IDS.remove(idKey());
+        }
         Map<String, Object> m = json(resp, "run workflow");
         Object id = m.get("workflowExecutionId");
         if (id == null) {
